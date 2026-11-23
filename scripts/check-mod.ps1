@@ -10,7 +10,9 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Path,
-    [string]$InstallDir
+    [string]$InstallDir,
+    # Keep the built DLLs here as <arch>.dll (used by install-fork.ps1) instead of deleting them.
+    [string]$OutputDir
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Windhawk.Common.ps1"
@@ -49,8 +51,9 @@ $unknown = @($arches | Where-Object { -not $targets.ContainsKey($_) })
 if ($unknown.Count -gt 0) { Write-Host "Unsupported @architecture value(s): $($unknown -join ', ')"; exit 2 }
 $compilerOptions = (@(Get-HeaderValues 'compilerOptions') -join ' ')
 
-$outDir = Join-Path ([IO.Path]::GetTempPath()) ('wh-check-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $outDir | Out-Null
+$keepOutput = [bool]$OutputDir
+$outDir = if ($keepOutput) { [IO.Path]::GetFullPath($OutputDir) } else { Join-Path ([IO.Path]::GetTempPath()) ('wh-check-' + [guid]::NewGuid().ToString('N')) }
+New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $failed = $false
 $built = 0
 try {
@@ -93,6 +96,6 @@ try {
         }
     }
 }
-finally { Remove-Item -Recurse -Force -LiteralPath $outDir -ErrorAction SilentlyContinue }
+finally { if (-not $keepOutput) { Remove-Item -Recurse -Force -LiteralPath $outDir -ErrorAction SilentlyContinue } }
 if ($failed -or $built -eq 0) { exit 1 }
 exit 0

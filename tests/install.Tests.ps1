@@ -1,0 +1,24 @@
+. "$PSScriptRoot\_helpers.ps1"
+
+$script = "$RepoRoot\scripts\install-fork.ps1"
+$modsKey = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Windhawk\Engine\Mods'
+$before = Test-Path -LiteralPath "$modsKey\local@taskbar-dock-animation-precise"
+
+# 1. Dry run: builds nothing into Windhawk, shows exactly what a real run writes
+$out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Fork 'taskbar-dock-animation-precise' -DryRun 2>&1 | Out-String
+Assert-True ($LASTEXITCODE -eq 0) "dry run exit 0, got $LASTEXITCODE`: $out"
+foreach ($expected in 'local@taskbar-dock-animation-precise', 'LibraryFileName', 'Version = 1.9.2-fork.1', 'Architecture = x86-64', 'Include = explorer.exe', 'Disabled = 1 (original taskbar-dock-animation)', 'reg copy', 'Engine\Mods\64\local@taskbar-dock-animation-precise_1.9.2-fork.1_') {
+    Assert-True ($out -match [regex]::Escape($expected)) "dry run shows '$expected'"
+}
+Assert-True ((Test-Path -LiteralPath "$modsKey\local@taskbar-dock-animation-precise") -eq $before) 'dry run did not create the fork key'
+
+# 2. Mods without @architecture get both 32- and 64-bit DLLs; multiple @exclude lines are joined with |
+$out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Fork 'windows-animations-drr' -DryRun 2>&1 | Out-String
+Assert-True ($LASTEXITCODE -eq 0) "windows-animations dry run exit 0, got $LASTEXITCODE"
+Assert-True ($out -match [regex]::Escape('Engine\Mods\32\local@windows-animations-drr_')) 'all-architecture mod gets a 32-bit DLL'
+Assert-True ($out -match [regex]::Escape('Engine\Mods\64\local@windows-animations-drr_')) 'all-architecture mod gets a 64-bit DLL'
+Assert-True ($out -match 'Exclude = TextInputHost\.exe\|ShellExperienceHost\.exe\|') 'multiple @exclude lines joined with |'
+
+# 3. Unknown fork: refused
+$out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Fork 'no-such-fork' -DryRun 2>&1 | Out-String
+Assert-True ($LASTEXITCODE -eq 2) "unknown fork exits 2, got $LASTEXITCODE"

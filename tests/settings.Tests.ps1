@@ -2,21 +2,30 @@
 
 $script = "$RepoRoot\scripts\copy-mod-settings.ps1"
 $modsKey = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Windhawk\Engine\Mods'
-$target = 'local@windows-animations-drr'
-$targetSettings = "$modsKey\$target\Settings"
-$before = Test-Path -LiteralPath $targetSettings
 
-# 1. Dry run lists the original's settings and writes nothing
-$out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -From 'windows-animations' -To $target -DryRun 2>&1 | Out-String
-Assert-True ($LASTEXITCODE -eq 0) "dry run exit 0, got $LASTEXITCODE`: $out"
-Assert-True ($out -match 'gpu_acceleration|duration_ms|effect_style') 'dry run lists the original settings values'
-Assert-True ($out -match [regex]::Escape('reg copy')) 'dry run shows the reg copy command it would run'
-Assert-True ((Test-Path -LiteralPath $targetSettings) -eq $before) 'dry run did not touch the fork settings key'
+function Invoke-Copy {
+    param([string[]]$Arguments)
+    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script @Arguments 2>&1 | Out-String
+    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $out }
+}
 
-# 2. Unknown source mod: refused with exit 2
-$out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -From 'no-such-mod-xyz' -To $target -DryRun 2>&1 | Out-String
-Assert-True ($LASTEXITCODE -eq 2) "unknown source mod exits 2, got $LASTEXITCODE"
+# 1. Fork not installed: the original's settings are listed, then exit 4, in a dry run and a real run alike
+#    (the real run stops before asking for UAC, so this is safe).
+$notInstalled = 'local@no-such-fork-xyz'
+Assert-True (-not (Test-Path -LiteralPath "$modsKey\$notInstalled")) 'test fork id is not installed'
+foreach ($dry in $true, $false) {
+    $args = @('-From', 'windows-animations', '-To', $notInstalled)
+    if ($dry) { $args += '-DryRun' }
+    $r = Invoke-Copy $args
+    Assert-True ($r.ExitCode -eq 4) "not-installed fork exits 4 (dry run: $dry), got $($r.ExitCode)"
+    Assert-True ($r.Output -match 'gpu_acceleration|duration_ms|effect_style') 'the original settings values are listed'
+}
+Assert-True (-not (Test-Path -LiteralPath "$modsKey\$notInstalled")) 'nothing was created for the missing fork'
 
-# 3. Target must be a local@ fork id
-$out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -From 'windows-animations' -To 'windows-animations' -DryRun 2>&1 | Out-String
-Assert-True ($LASTEXITCODE -eq 2) "target without local@ prefix exits 2, got $LASTEXITCODE"
+# 2. Bad arguments: exit 2
+$r = Invoke-Copy @('-From', 'no-such-mod-xyz', '-To', $notInstalled, '-DryRun')
+Assert-True ($r.ExitCode -eq 2) "unknown source mod exits 2, got $($r.ExitCode)"
+$r = Invoke-Copy @('-From', 'windows-animations', '-To', 'windows-animations', '-DryRun')
+Assert-True ($r.ExitCode -eq 2) "target without local@ prefix exits 2, got $($r.ExitCode)"
+$r = Invoke-Copy @('-From', $notInstalled, '-To', $notInstalled, '-DryRun')
+Assert-True ($r.ExitCode -eq 2) "source == target exits 2 (would delete the fork's settings), got $($r.ExitCode)"

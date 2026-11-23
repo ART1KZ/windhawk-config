@@ -15,7 +15,7 @@
 1. Скачайте новый `mods/taskbar-autohide-instant-show.wh.cpp` из upstream и замените им `upstream.wh.cpp`.
 2. Наложите правки: `git -c core.autocrlf=false apply --3way taskbar-autohide-instant-show-timing.patch` (при конфликте разрешите его вручную).
 3. Проверьте сборку: `powershell -File scripts\check-mod.ps1 -Path mods\taskbar-autohide-instant-show-timing\taskbar-autohide-instant-show-timing.wh.cpp`.
-4. Обновите патч: `powershell -File scripts\make-patch.ps1 -Fork taskbar-autohide-instant-show-timing`, затем переустановите форк по `docs/INSTALL.md`.
+4. Обновите патч: `powershell -File scripts\make-patch.ps1 -Fork taskbar-autohide-instant-show-timing`, затем переустановите форк: `powershell -File scripts\install-fork.ps1 -Fork taskbar-autohide-instant-show-timing` (настройки форка сохранятся).
 
 ## Изменения форка поверх `_timing`
 

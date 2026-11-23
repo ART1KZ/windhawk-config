@@ -165,3 +165,35 @@ function Resolve-FullPath {
     if ($full -match '^[A-Za-z]:$') { $full += '\' }
     return $full
 }
+
+function Get-ForkOrigins {
+    # Fork id (folder under mods\) -> id of the original mod it replaces.
+    return @{
+        'windows-animations-drr'               = 'windows-animations'
+        'taskbar-autohide-instant-show-timing' = 'taskbar-autohide-instant-show'
+        'slick-window-arrangement-vsync'       = 'slick-window-arrangement'
+        'taskbar-dock-animation-precise'       = 'taskbar-dock-animation'
+    }
+}
+
+function Get-ModHeader {
+    # Metadata from the // ==WindhawkMod== block only (not from the readme or code).
+    param([Parameter(Mandatory)][string]$Path)
+    $text = [IO.File]::ReadAllText($Path)
+    $block = [regex]::Match($text, '(?s)//\s*==WindhawkMod==(.*?)//\s*==/WindhawkMod==').Groups[1].Value
+    $values = @{}
+    foreach ($m in [regex]::Matches($block, '(?m)^//\s+@([A-Za-z]+)\s+(.+?)\s*$')) {
+        $key = $m.Groups[1].Value
+        if (-not $values.ContainsKey($key)) { $values[$key] = @() }
+        $values[$key] += $m.Groups[2].Value
+    }
+    $first = { param($k) if ($values.ContainsKey($k)) { $values[$k][0] } else { '' } }
+    $list = { param($k) if ($values.ContainsKey($k)) { @($values[$k] | ForEach-Object { $_ -split '\s+' } | Where-Object { $_ }) } else { @() } }
+    [pscustomobject]@{
+        Id           = & $first 'id'
+        Version      = & $first 'version'
+        Include      = @(if ($values.ContainsKey('include')) { $values['include'] } else { @() })
+        Exclude      = @(if ($values.ContainsKey('exclude')) { $values['exclude'] } else { @() })
+        Architecture = & $list 'architecture'
+    }
+}

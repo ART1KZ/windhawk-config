@@ -14,7 +14,7 @@
 1. Скачайте новый `mods/windows-animations.wh.cpp` из upstream и замените им `upstream.wh.cpp`.
 2. Наложите правки: `git -c core.autocrlf=false apply --3way windows-animations-drr.patch` (при конфликте разрешите его вручную).
 3. Проверьте сборку: `powershell -File scripts\check-mod.ps1 -Path mods\windows-animations-drr\windows-animations-drr.wh.cpp`.
-4. Обновите патч: `powershell -File scripts\make-patch.ps1 -Fork windows-animations-drr`, затем переустановите форк по `docs/INSTALL.md`.
+4. Обновите патч: `powershell -File scripts\make-patch.ps1 -Fork windows-animations-drr`, затем переустановите форк: `powershell -File scripts\install-fork.ps1 -Fork windows-animations-drr` (настройки форка сохранятся).
 
 ## Изменения форка поверх `_drr`
 

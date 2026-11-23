@@ -17,4 +17,4 @@
 1. Скачайте новый `mods/slick-window-arrangement.wh.cpp` из upstream и замените им `upstream.wh.cpp`.
 2. Наложите правки: `git -c core.autocrlf=false apply --3way slick-window-arrangement-vsync.patch` (при конфликте разрешите его вручную).
 3. Проверьте сборку: `powershell -File scripts\check-mod.ps1 -Path mods\slick-window-arrangement-vsync\slick-window-arrangement-vsync.wh.cpp`.
-4. Обновите патч: `powershell -File scripts\make-patch.ps1 -Fork slick-window-arrangement-vsync`, затем переустановите форк по `docs/INSTALL.md`.
+4. Обновите патч: `powershell -File scripts\make-patch.ps1 -Fork slick-window-arrangement-vsync`, затем переустановите форк: `powershell -File scripts\install-fork.ps1 -Fork slick-window-arrangement-vsync` (настройки форка сохранятся).

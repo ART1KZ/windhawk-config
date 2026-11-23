@@ -3,12 +3,12 @@
     Copies a Windhawk mod's settings to its local@ fork, with Windows' own reg.exe.
 .DESCRIPTION
     Replaces HKLM\SOFTWARE\Windhawk\Engine\Mods\<To>\Settings with a copy of
-    ...\Mods\<From>\Settings (reg delete + reg copy /s), so array settings are not merged.
-    The fork must already be installed (compiled once in the Windhawk editor).
+    ...\Mods\<From>\Settings (reg delete + reg copy /s), so array settings are not merged, then sets
+    the fork's SettingsChangeTime like Windhawk's UI does on a save, so the engine reloads them.
+    The fork must already be installed (scripts\install-fork.ps1 or the Windhawk editor).
     Writing HKLM needs administrator rights: the script asks via UAC and shows the result here.
     -DryRun lists the values and the commands, and changes nothing.
-    Afterwards disable and re-enable the fork in Windhawk so it reloads its settings.
-    Exit codes: 0 ok, 2 bad arguments (unknown source mod, target not local@),
+    Exit codes: 0 ok, 2 bad arguments (unknown source mod, target not local@, source == target),
                 4 fork not installed, 5 UAC refused, 7 reg command failed.
 #>
 [CmdletBinding()]
@@ -30,6 +30,10 @@ if (-not $To.StartsWith('local@')) {
     Write-Host "Target must be a local fork id (local@...), got '$To'."
     exit 2
 }
+if ($From -eq $To) {
+    Write-Host 'Source and target are the same mod; nothing to copy.'
+    exit 2
+}
 if (-not (Test-Path -LiteralPath "Registry::$sourceKey")) {
     Write-Host "No settings for mod '$From' ($sourceKey not found)."
     exit 2
@@ -40,21 +44,23 @@ $names = @($values.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' }
 Write-Host "Settings of '$From' ($($names.Count) values):"
 foreach ($n in $names) { Write-Host ("  {0} = {1}" -f $n, $values.$n) }
 
+if (-not (Test-Path -LiteralPath "Registry::$targetModKey")) {
+    Write-Host "Fork '$To' is not installed yet: run scripts\install-fork.ps1 first (see docs/INSTALL.md)."
+    exit 4
+}
+
+$targetHasSettings = Test-Path -LiteralPath "Registry::$targetKey"
 $deleteArgs = @('delete', $targetKey, '/f')
 $copyArgs = @('copy', $sourceKey, $targetKey, '/s', '/f')
 $deleteText = 'reg ' + (($deleteArgs | ForEach-Object { ConvertTo-CommandLineArg $_ }) -join ' ')
 $copyText = 'reg ' + (($copyArgs | ForEach-Object { ConvertTo-CommandLineArg $_ }) -join ' ')
 
 if ($DryRun) {
-    Write-Host "[dry-run] $deleteText"
+    if ($targetHasSettings) { Write-Host "[dry-run] $deleteText" }
     Write-Host "[dry-run] $copyText"
+    Write-Host "[dry-run] SettingsChangeTime = <now> ($To)"
     Write-Host 'Dry run finished; nothing was changed.'
     exit 0
-}
-
-if (-not (Test-Path -LiteralPath "Registry::$targetModKey")) {
-    Write-Host "Fork '$To' is not installed yet: compile it in the Windhawk editor first (see docs/INSTALL.md)."
-    exit 4
 }
 
 if (-not (Test-IsAdministrator)) {
@@ -73,7 +79,7 @@ if (-not (Test-IsAdministrator)) {
 if ($LogPath) { Start-Transcript -LiteralPath $LogPath -Force | Out-Null }
 $exitCode = 0
 try {
-    if (Test-Path -LiteralPath "Registry::$targetKey") {
+    if ($targetHasSettings) {
         Write-Host "> $deleteText"
         $r = Invoke-NativeCommand -FilePath 'reg.exe' -Arguments $deleteArgs
         if ($r.ExitCode -ne 0) { throw "reg delete failed ($($r.ExitCode)): $($r.Output)" }
@@ -81,7 +87,10 @@ try {
     Write-Host "> $copyText"
     $r = Invoke-NativeCommand -FilePath 'reg.exe' -Arguments $copyArgs
     if ($r.ExitCode -ne 0) { throw "reg copy failed ($($r.ExitCode)): $($r.Output)" }
-    Write-Host "Settings copied. Disable and re-enable '$To' in Windhawk so it reloads them."
+    # Same as Windhawk's UI on every settings save (Unix time, seconds): the engine reloads them.
+    New-ItemProperty -LiteralPath "Registry::$targetModKey" -Name 'SettingsChangeTime' -PropertyType DWord `
+        -Value ([int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) -Force | Out-Null
+    Write-Host "Settings copied to '$To'."
 }
 catch {
     Write-Host "FAILED: $($_.Exception.Message)"
