@@ -2,7 +2,7 @@
 // @id              windows-animations-drr
 // @name            Windows Animations (fork)
 // @description     Smooth minimize, restore, close, switch animations for windows.
-// @version         1.3.7-fork.1
+// @version         1.3.7-fork.2
 // @author          ReDrag
 // @github          https://github.com/redrag2105
 // @donateUrl       https://ko-fi.com/redrag2105
@@ -507,7 +507,14 @@ struct CloseThanosParticle {
     uint32_t nextActive;
 };
 namespace AnimConstants {
-    constexpr float SwitchStartScale = 0.94f;
+    // Alt+Tab switch: start already visible and almost full size, so the
+    // chosen window shows on the first composed frame and the fade only
+    // finishes it (upstream: 0.94 scale from opacity 0, ~100 ms to "there").
+    constexpr float SwitchStartScale = 0.97f;
+    constexpr float SwitchStartOpacity = 0.45f;
+    // A quick Alt+Tab tap (switcher barely shown) gets a short animation.
+    constexpr DWORD kQuickAltTabMs = 200;
+    constexpr int kQuickAltTabDurationMs = 80;
     constexpr float MinimizeSpread = 0.65f;
     constexpr float PerlinNoiseScale = 150.0f;
     constexpr float PerlinLifeSpan = 0.15f;
@@ -1405,6 +1412,31 @@ static void Shutdown() {
 }
 }  // namespace RefreshBoost
 
+// Alt+Tab session boost (Explorer's tracker): held from the first foreground
+// change with Alt down until Alt is released, so under Dynamic Refresh Rate the
+// native switcher's own animations and the following switch animation run at
+// the boosted rate from their first frame. Acquired before the poll thread
+// starts and released only by it (or its start failure / unload), so the
+// acquire and the release never race.
+static std::atomic<bool> g_altTabSessionBoosted{false};
+static RefreshBoost::BoostFunction GetBoostFunction() {
+    const HMODULE module = GetModuleHandleW(L"dcomp.dll");
+    return module ? reinterpret_cast<RefreshBoost::BoostFunction>(
+                        GetProcAddress(module, "DCompositionBoostCompositorClock"))
+                  : nullptr;
+}
+static void AcquireAltTabSessionBoost() {
+    const RefreshBoost::BoostFunction boost = GetBoostFunction();
+    if (!boost || g_altTabSessionBoosted.exchange(true)) return;
+    if (FAILED(boost(TRUE))) g_altTabSessionBoosted.store(false);
+}
+static void ReleaseAltTabSessionBoost() {
+    if (!g_altTabSessionBoosted.exchange(false)) return;
+    if (const RefreshBoost::BoostFunction boost = GetBoostFunction()) {
+        RefreshBoost::ReleaseLater(boost);
+    }
+}
+
 // Windows counts each boost request. Pair every successful request with a
 // (delayed) release so simultaneous animations can end independently.
 class ScopedAnimationCompositorClock {
@@ -1505,7 +1537,9 @@ static void TouchAltTabSession() {
     }
 }
 static bool EnsureSharedStateMapped();
-static bool ConsumeAltTabIntent(HWND target, DWORD eventTime) {
+static bool ConsumeAltTabIntent(HWND target, DWORD eventTime,
+                                DWORD* startTickOut = nullptr) {
+    if (startTickOut) *startTickOut = 0;
     if (!EnsureSharedStateMapped()) return false;
     LONG epoch = 0;
     LONG heartbeat = 0;
@@ -1547,6 +1581,7 @@ static bool ConsumeAltTabIntent(HWND target, DWORD eventTime) {
         !g_consumedGeneration.compare_exchange_strong(consumed, generation, std::memory_order_relaxed)) {
         return false;
     }
+    if (startTickOut) *startTickOut = startTick;
     return true;
 }
 static bool IsAltTabSourceCandidate(HWND hWnd) {
@@ -5011,9 +5046,12 @@ static void StartAltTabSessionPoll() {
         }
     }
     g_altTabSessionPollRunning.store(true, std::memory_order_relaxed);
+    // Taken only here, right before the thread that releases it starts.
+    AcquireAltTabSessionBoost();
     g_hAltTabSessionThread = CreateThread(NULL, 0, AltTabSessionPollThread, NULL, 0, NULL);
     if (!g_hAltTabSessionThread) {
         g_altTabSessionPollRunning.store(false, std::memory_order_relaxed);
+        ReleaseAltTabSessionBoost();
     }
 }
 DWORD WINAPI AltTabSessionPollThread(LPVOID lpParam) {
@@ -5024,6 +5062,9 @@ DWORD WINAPI AltTabSessionPollThread(LPVOID lpParam) {
         if (!(GetAsyncKeyState(VK_MENU) & 0x8000)) break;
         Sleep(AnimConstants::AltTabPollMs);
     }
+    // Alt released: the linger in RefreshBoost keeps the rate up for the
+    // switch animation that follows.
+    ReleaseAltTabSessionBoost();
     g_altTabSessionPollRunning.store(false, std::memory_order_relaxed);
     return 0;
 }
@@ -5105,8 +5146,10 @@ DWORD WINAPI ExplorerFgHookThread(LPVOID lpParam) {
 }
 static bool ConsumeAltTabIntentForForeground(HWND hWnd,
                                              DWORD eventTime,
-                                             bool* swsSelectionOut = nullptr) {
+                                             bool* swsSelectionOut = nullptr,
+                                             DWORD* altTabStartTickOut = nullptr) {
     if (swsSelectionOut) *swsSelectionOut = false;
+    if (altTabStartTickOut) *altTabStartTickOut = 0;
     const SwsSelectionIntent swsIntent =
         ConsumeSwsSelectionIntent(hWnd, eventTime);
     if (swsIntent != SwsSelectionIntent::Unavailable) {
@@ -5114,7 +5157,7 @@ static bool ConsumeAltTabIntentForForeground(HWND hWnd,
         if (swsSelectionOut) *swsSelectionOut = accepted;
         return accepted;
     }
-    if (ConsumeAltTabIntent(hWnd, eventTime)) return true;
+    if (ConsumeAltTabIntent(hWnd, eventTime, altTabStartTickOut)) return true;
     if (!IsShellExplorerProcess() ||
         !(GetAsyncKeyState(VK_MENU) & 0x8000) ||
         g_altTabSessionPollRunning.load(std::memory_order_relaxed)) {
@@ -5133,7 +5176,7 @@ static bool ConsumeAltTabIntentForForeground(HWND hWnd,
     }
     BeginAltTabSession(source);
     StartAltTabSessionPoll();
-    return ConsumeAltTabIntent(hWnd, eventTime);
+    return ConsumeAltTabIntent(hWnd, eventTime, altTabStartTickOut);
 }
 DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
     SwitchAnimData* data = (SwitchAnimData*)lpParam;
@@ -5168,6 +5211,10 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
         }
     } guard{hWnd, needsFullExplorerRepair};
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    // Request the boosted refresh rate (and pay any QueryDisplayConfig cache
+    // miss) before the ghost setup, so the boost is already ramping during
+    // the first DwmFlush wait instead of starting after the first frame.
+    ScopedAnimationCompositorClock compositorClock(hWnd);
     RECT winRect;
     if (g_unloading.load(std::memory_order_relaxed) || !IsWindow(hWnd) || !IsAppMainWindow(hWnd, true) || !GetWindowRect(hWnd, &winRect)) {
         return 0; 
@@ -5195,15 +5242,28 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
         return 0;
     }
     SetPropW(hGhost, kPropSwitchAnimationGhost, reinterpret_cast<HANDLE>(TRUE));
-    // Configure an invisible first frame before showing the host. Commit the
-    // real-window cloak and thumbnail setup before starting the animation
-    // clock, so setup latency cannot skip the beginning of the fade.
+    // Configure the first frame before showing the host: the target already
+    // partly visible at the start scale, so it is on screen with the first
+    // composition. Commit the real-window cloak and thumbnail setup before
+    // starting the animation clock, so setup latency cannot skip the fade.
     DWM_THUMBNAIL_PROPERTIES initialProps{};
     initialProps.dwFlags = DWM_TNP_VISIBLE | DWM_TNP_OPACITY |
                           DWM_TNP_RECTDESTINATION;
     initialProps.fVisible = TRUE;
-    initialProps.opacity = 0;
-    initialProps.rcDestination = {0, 0, ghostW, ghostH};
+    initialProps.opacity = (BYTE)(255.0f * AnimConstants::SwitchStartOpacity);
+    {
+        const float s = AnimConstants::SwitchStartScale;
+        const int w0 = extRect.right - extRect.left;
+        const int h0 = extRect.bottom - extRect.top;
+        const int tw = (int)(w0 * s);
+        const int th = (int)(h0 * s);
+        const float cx0 = (extRect.left - winRect.left) + w0 / 2.0f;
+        const float cy0 = (extRect.top - winRect.top) + h0 / 2.0f;
+        initialProps.rcDestination.left = (int)(cx0 - tw / 2.0f);
+        initialProps.rcDestination.top = (int)(cy0 - th / 2.0f);
+        initialProps.rcDestination.right = initialProps.rcDestination.left + tw;
+        initialProps.rcDestination.bottom = initialProps.rcDestination.top + th;
+    }
     hr = DwmUpdateThumbnailProperties(hThumb, &initialProps);
     if (FAILED(hr)) {
         Wh_Log(L"Switch thumbnail setup failed hwnd=%p hr=0x%08X", hWnd, hr);
@@ -5218,7 +5278,6 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
                hWnd, static_cast<unsigned long>(GetTickCount() - preparedTick),
                needsFullExplorerRepair);
     }
-    ScopedAnimationCompositorClock compositorClock(hWnd);
     LARGE_INTEGER qpcFreq, qpcStart, qpcNow;
     QueryPerformanceFrequency(&qpcFreq);
     QueryPerformanceCounter(&qpcStart);
@@ -5249,7 +5308,7 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
         DWM_THUMBNAIL_PROPERTIES props{};
         props.dwFlags = DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY;
         props.fVisible = TRUE;
-        props.opacity = (BYTE)(255.0f * ease);
+        props.opacity = (BYTE)(255.0f * (AnimConstants::SwitchStartOpacity + (1.0f - AnimConstants::SwitchStartOpacity) * ease));
         props.rcDestination.left = thumbX;
         props.rcDestination.top = thumbY;
         props.rcDestination.right = thumbX + thumbW;
@@ -5280,8 +5339,9 @@ void CALLBACK ForegroundEventProc(HWINEVENTHOOK, DWORD event, HWND hWnd,
     if (windowPid != GetCurrentProcessId() || GetForegroundWindow() != hWnd ||
         IsIconic(hWnd) || !IsAppMainWindow(hWnd, true)) return;
     bool swsSelection = false;
+    DWORD altTabStartTick = 0;
     if (!ConsumeAltTabIntentForForeground(hWnd, dwmsEventTime,
-                                          &swsSelection)) return;
+                                          &swsSelection, &altTabStartTick)) return;
     {
         std::lock_guard<std::mutex> lock(g_StateMutex);
         if (!g_AnimActive.insert(hWnd).second) {
@@ -5307,10 +5367,19 @@ void CALLBACK ForegroundEventProc(HWINEVENTHOOK, DWORD event, HWND hWnd,
                static_cast<unsigned long>(dwmsEventTime
                    ? preparedTick - dwmsEventTime : 0));
     }
+    int durationMs = g_switchDurationMs.load(std::memory_order_relaxed);
+    // Quick Alt+Tab tap (switcher barely shown, e.g. toggling between two
+    // windows): keep the effect but make it short so it never feels late.
+    // Signed: a session started by this very activation (Explorer race
+    // fallback, Alt+F4 with Alt held) can be stamped slightly after the event.
+    const LONG sessionMs = (altTabStartTick && dwmsEventTime)
+        ? (LONG)(dwmsEventTime - altTabStartTick) : -1;
+    if (!swsSelection && sessionMs > 0 &&
+        sessionMs < (LONG)AnimConstants::kQuickAltTabMs) {
+        durationMs = (std::min)(durationMs, AnimConstants::kQuickAltTabDurationMs);
+    }
     auto* data = new (std::nothrow)
-        SwitchAnimData{hWnd,
-                       g_switchDurationMs.load(std::memory_order_relaxed),
-                       preparedTick};
+        SwitchAnimData{hWnd, durationMs, preparedTick};
     if (!data || !StartWorkerThread(SwitchingAnimThread, data)) {
         Wh_Log(L"Switch animation worker failed hwnd=%p", hWnd);
         // The repair helper itself upgrades active AccentBlur to full repair.
@@ -14782,5 +14851,6 @@ void Wh_ModUninit() {
     CloseSharedEffectShuffleState();
     CloseSharedState();
     // Workers are joined: drain delayed boost releases before the DLL unloads.
+    ReleaseAltTabSessionBoost();
     RefreshBoost::Shutdown();
 }
