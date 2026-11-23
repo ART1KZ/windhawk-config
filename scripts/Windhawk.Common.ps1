@@ -98,24 +98,28 @@ function Get-ModLibraryMap {
     return $map
 }
 
-function Test-ModNeeds32Bit {
-    # Empty Architecture means "all architectures"; on x64 Windows that includes 32-bit (x86) processes.
+function Get-ModDllFolders {
+    # Engine\Mods subfolders a mod needs, from its Architecture value.
+    # Empty means all architectures: on x64 Windows both 32-bit and 64-bit processes.
     param([string]$Architecture)
-    if (-not $Architecture) { return $true }
-    return @($Architecture -split '[\s,|;]+' | Where-Object { $_ -ieq 'x86' }).Count -gt 0
+    if (-not $Architecture) { return @('64', '32') }
+    $tokens = @($Architecture -split '[\s,|;]+' | Where-Object { $_ })
+    $folders = @()
+    if ($tokens -contains 'x86-64' -or $tokens -contains 'amd64') { $folders += '64' }
+    if ($tokens -contains 'x86') { $folders += '32' }
+    if ($folders.Count -eq 0) { $folders += '64' }
+    return $folders
 }
 
-function Test-WindhawkBackup {
-    # Returns the ids of mods whose LibraryFileName DLL is missing from the backup (empty = complete).
-    param([Parameter(Mandatory)][string]$BackupPath)
+function Test-ModDlls {
+    # Returns the ids of mods (from a reg export) whose LibraryFileName DLL is missing under ModsDir\32|64.
+    param([Parameter(Mandatory)][string]$RegFile, [Parameter(Mandatory)][string]$ModsDir)
 
     $missing = @()
-    foreach ($e in Get-ModRegistryEntries -RegFile (Join-Path $BackupPath 'windhawk.reg')) {
+    foreach ($e in Get-ModRegistryEntries -RegFile $RegFile) {
         if (-not $e.LibraryFileName) { continue }
-        $folders = @('64')
-        if (Test-ModNeeds32Bit -Architecture $e.Architecture) { $folders += '32' }
-        foreach ($f in $folders) {
-            if (-not (Test-Path -LiteralPath (Join-Path $BackupPath "Engine\Mods\$f\$($e.LibraryFileName)"))) {
+        foreach ($f in Get-ModDllFolders -Architecture $e.Architecture) {
+            if (-not (Test-Path -LiteralPath (Join-Path $ModsDir "$f\$($e.LibraryFileName)"))) {
                 $missing += $e.ModId
                 break
             }
@@ -124,7 +128,40 @@ function Test-WindhawkBackup {
     return $missing
 }
 
+function Test-WindhawkBackup {
+    # Returns the ids of mods whose LibraryFileName DLL is missing from the backup (empty = complete).
+    param([Parameter(Mandatory)][string]$BackupPath)
+    return Test-ModDlls -RegFile (Join-Path $BackupPath 'windhawk.reg') -ModsDir (Join-Path $BackupPath 'Engine\Mods')
+}
+
 function Test-IsAdministrator {
     $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Invoke-NativeCommand {
+    # Runs a native program and captures stdout+stderr as text. Windows PowerShell 5.1 turns redirected
+    # stderr lines into terminating errors under ErrorActionPreference=Stop (reg.exe prints success there).
+    param([Parameter(Mandatory)][string]$FilePath, [string[]]$Arguments = @())
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $output = & $FilePath @Arguments 2>&1 | ForEach-Object { "$_" } }
+    finally { $ErrorActionPreference = $previous }
+    [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = ($output -join "`n") }
+}
+
+function ConvertTo-CommandLineArg {
+    # Quotes one argument for a Windows command line (CommandLineToArgvW rules), incl. trailing backslashes.
+    param([string]$Value)
+    if ($Value -and $Value -notmatch '[\s"]') { return $Value }
+    return '"' + ($Value -replace '(\*)"', '$1$1\"' -replace '(\+)$', '$1$1') + '"'
+}
+
+function Resolve-FullPath {
+    # Full path relative to the current PowerShell location, without a trailing backslash (except drive roots).
+    param([Parameter(Mandatory)][string]$Path)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $full = $full.TrimEnd('\')
+    if ($full -match '^[A-Za-z]:$') { $full += '\' }
+    return $full
 }
