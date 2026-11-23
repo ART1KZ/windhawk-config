@@ -1,8 +1,8 @@
 diff --git a/upstream.wh.cpp b/slick-window-arrangement-vsync.wh.cpp
-index 52c4c82..24ee0fb 100644
+index 52c4c82..242f349 100644
 --- a/upstream.wh.cpp
 +++ b/slick-window-arrangement-vsync.wh.cpp
-@@ -1,8 +1,8 @@
+@@ -1,13 +1,15 @@
  // ==WindhawkMod==
 -// @id              slick-window-arrangement
 -// @name            Slick Window Arrangement
@@ -10,11 +10,18 @@ index 52c4c82..24ee0fb 100644
 +// @name            Slick Window Arrangement (fork)
  // @description     Make window arrangement more slick and pleasant with a sliding animation and snapping
 -// @version         1.0.2
-+// @version         1.0.2-fork.1
++// @version         1.0.2-fork.2
  // @author          m417z
  // @github          https://github.com/m417z
  // @twitter         https://twitter.com/m417z
-@@ -60,7 +60,9 @@ sliding animation and window snapping.
+ // @homepage        https://m417z.com/
+ // @include         *
++// @exclude         GCUService.exe
++// @exclude         GCUBridge.exe
+ // @compilerOptions -lcomctl32 -ldwmapi
+ // ==/WindhawkMod==
+ 
+@@ -60,7 +62,9 @@ sliding animation and window snapping.
  #include <tlhelp32.h>
  #include <windowsx.h>
  
@@ -24,7 +31,7 @@ index 52c4c82..24ee0fb 100644
  #include <memory>
  #include <mutex>
  #include <optional>
-@@ -619,11 +621,150 @@ private:
+@@ -619,11 +623,150 @@ private:
      MoveSnapshot* snapshot[3]{};
  };
  
@@ -177,7 +184,7 @@ index 52c4c82..24ee0fb 100644
  
          HMONITOR monitor = MonitorFromPoint(cursorPoint, MONITOR_DEFAULTTONEAREST);
  
-@@ -633,7 +774,22 @@ public:
+@@ -633,7 +776,22 @@ public:
      }
  
      ~WindowSlideTimer() {
@@ -201,7 +208,7 @@ index 52c4c82..24ee0fb 100644
      }
  
      WindowSlideTimer(const WindowSlideTimer&) = delete;
-@@ -660,18 +816,52 @@ public:
+@@ -660,18 +818,52 @@ public:
              }
          }
  
@@ -258,7 +265,7 @@ index 52c4c82..24ee0fb 100644
          }
  
          POINT anchor{ currentX + cursorPoint.x, currentY + cursorPoint.y };
-@@ -712,18 +902,8 @@ public:
+@@ -712,18 +904,8 @@ public:
              }
          }
  
@@ -279,7 +286,7 @@ index 52c4c82..24ee0fb 100644
  
          if (windowMagnet) {
              int magnetX = currentX;
-@@ -754,11 +934,15 @@ public:
+@@ -754,11 +936,15 @@ public:
          lastCy = rect.bottom - rect.top;
  
          frame++;
@@ -297,7 +304,7 @@ index 52c4c82..24ee0fb 100644
      int frame = 0;
      POINT cursorPoint;
      RECT workArea;
-@@ -839,6 +1023,39 @@ void CALLBACK WindowSlideTimerProc(HWND hWnd, UINT uMsg, UINT_PTR idTimer, DWORD
+@@ -839,6 +1025,39 @@ void CALLBACK WindowSlideTimerProc(HWND hWnd, UINT uMsg, UINT_PTR idTimer, DWORD
      }
  }
  
@@ -337,7 +344,7 @@ index 52c4c82..24ee0fb 100644
  void OnEnterSizeMove(HWND hWnd)
  {
      KillWindowSlideTimer(hWnd);
-@@ -867,6 +1084,7 @@ void OnExitSizeMove(HWND hWnd)
+@@ -867,6 +1086,7 @@ void OnExitSizeMove(HWND hWnd)
              DWORD messagePos = GetMessagePos();
  
              g_winSlideTimers.try_emplace(hWnd,
@@ -345,7 +352,7 @@ index 52c4c82..24ee0fb 100644
                  WindowSlideTimerProc,
                  GET_X_LPARAM(messagePos) - x,
                  GET_Y_LPARAM(messagePos) - y,
-@@ -1030,6 +1248,11 @@ LRESULT CALLBACK SubclassWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
+@@ -1030,6 +1250,11 @@ LRESULT CALLBACK SubclassWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
              KillWindowSlideTimer(hWnd);
              RemoveWindowSubclass(hWnd, SubclassWndProc, 0);
          }
@@ -357,7 +364,7 @@ index 52c4c82..24ee0fb 100644
          break;
      }
  
-@@ -1179,6 +1402,10 @@ BOOL Wh_ModInit()
+@@ -1179,6 +1404,10 @@ BOOL Wh_ModInit()
  {
      Wh_Log(L"Init");
  
@@ -368,7 +375,7 @@ index 52c4c82..24ee0fb 100644
      LoadSettings();
  
      HMODULE hUser32 = LoadLibrary(L"user32.dll");
-@@ -1237,6 +1464,12 @@ void Wh_ModUninit()
+@@ -1237,6 +1466,12 @@ void Wh_ModUninit()
      while (g_hookRefCount > 0) {
          Sleep(200);
      }

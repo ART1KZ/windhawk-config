@@ -2,12 +2,14 @@
 // @id              slick-window-arrangement-vsync
 // @name            Slick Window Arrangement (fork)
 // @description     Make window arrangement more slick and pleasant with a sliding animation and snapping
-// @version         1.0.2-fork.1
+// @version         1.0.2-fork.2
 // @author          m417z
 // @github          https://github.com/m417z
 // @twitter         https://twitter.com/m417z
 // @homepage        https://m417z.com/
 // @include         *
+// @exclude         GCUService.exe
+// @exclude         GCUBridge.exe
 // @compilerOptions -lcomctl32 -ldwmapi
 // ==/WindhawkMod==
 

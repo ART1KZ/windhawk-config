@@ -5,7 +5,8 @@ $modsKey = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Windhawk\Engine\Mods'
 $before = Test-Path -LiteralPath "$modsKey\local@taskbar-dock-animation-precise"
 
 # 1. Dry run: builds nothing into Windhawk, shows exactly what a real run writes
-$out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Fork 'taskbar-dock-animation-precise' -DryRun 2>&1 | Out-String
+#    (-CopySettings: the settings copy is planned whether or not the fork is already installed here)
+$out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Fork 'taskbar-dock-animation-precise' -DryRun -CopySettings 2>&1 | Out-String
 Assert-True ($LASTEXITCODE -eq 0) "dry run exit 0, got $LASTEXITCODE`: $out"
 foreach ($expected in 'local@taskbar-dock-animation-precise', 'LibraryFileName', 'Version = 1.9.2-fork.1', 'Architecture = x86-64', 'Include = explorer.exe', 'Disabled = 1 (original taskbar-dock-animation)', 'reg copy', 'Engine\Mods\64\local@taskbar-dock-animation-precise_1.9.2-fork.1_') {
     Assert-True ($out -match [regex]::Escape($expected)) "dry run shows '$expected'"

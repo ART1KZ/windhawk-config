@@ -25,3 +25,8 @@ Assert-True ($slide -match 'std::pow\(slowdownMultiplier, dt / kNominalTickSecon
 Assert-True ($slide -notmatch 'std::clamp\(dt, 0\.001') 'slick: no 1 ms floor on dt (simulated time must not run ahead)'
 Assert-True ($slick -match '(?s)BOOL Wh_ModInit\(\)\s*\{.*?g_uninitializing = false;') 'slick: re-init after a slow unload is not left inert'
 Assert-True ($dock -notmatch 'elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>') 'dock: bounce timing in fractional milliseconds too'
+
+# MECHREVO Control Center processes: the original Slick hung there on unload (no windows to fling anyway)
+. "$RepoRoot\scripts\Windhawk.Common.ps1"
+$slickHeader = Get-ModHeader -Path (Join-Path $RepoRoot 'mods\slick-window-arrangement-vsync\slick-window-arrangement-vsync.wh.cpp')
+Assert-True ($slickHeader.Exclude -contains 'GCUService.exe' -and $slickHeader.Exclude -contains 'GCUBridge.exe') 'slick: excluded from the MECHREVO Control Center service processes'
