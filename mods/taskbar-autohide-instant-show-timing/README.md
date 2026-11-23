@@ -16,3 +16,11 @@
 2. Наложите правки: `git -c core.autocrlf=false apply --3way taskbar-autohide-instant-show-timing.patch` (при конфликте разрешите его вручную).
 3. Проверьте сборку: `powershell -File scripts\check-mod.ps1 -Path mods$1$1.wh.cpp`.
 4. Обновите патч: `powershell -File scripts\make-patch.ps1 -Fork taskbar-autohide-instant-show-timing`, затем переустановите форк по `docs/INSTALL.md`.
+
+## Изменения форка поверх `_timing`
+
+- **Каждый кадр выравнивается через `DwmFlush` во всех режимах**, а не только в fade. Из цикла убран `Sleep`: в explorer.exe он работает с шагом ~15,6 мс и пропускал 1–2 кадра при 120 Гц (особенно в `slideFade`).
+- **FPS ограничивается только тогда, когда `frameRate` ниже частоты экрана**, и для этого используется высокоточный waitable-таймер. Ожидания короче четверти кадра считаются дрожанием vblank и пропускаются.
+- **120 Гц (буст DRR) запрашиваются для всех типов анимации при `frameRate > 60`**, а не только для fade.
+- **Панель не поднимается в TOPMOST поверх полноэкранных приложений и презентаций** (`SHQueryUserNotificationState`). Если мод поднял панель сам, после скрытия он возвращает её в обычный z-order.
+- Разбор ложных скрытий панели: [`HIDE-LOGIC.md`](HIDE-LOGIC.md).

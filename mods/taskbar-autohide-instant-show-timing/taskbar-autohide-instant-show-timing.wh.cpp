@@ -123,6 +123,7 @@ For all other modes, use *Show/Hide duration (ms)* to control timing.
 #include <dwmapi.h>
 #include <math.h>
 #include <psapi.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -328,7 +329,15 @@ void DoCustomAnimation(HWND hWnd,
     bool usePosition = (animType == 1 || animType == 2 || animType == 4 ||
                         animType == 5);
     bool useFade = (animType == 3 || animType == 4);
-    ScopedTaskbarRefreshBoost refreshBoost(useFade && frameRate >= 100);
+    // Every mode is paced by DwmFlush below, so every mode above 60 fps asks
+    // Dynamic Refresh Rate for the boosted rate (a no-op with a fixed rate).
+    ScopedTaskbarRefreshBoost refreshBoost(frameRate > 60);
+    // Caps the frame rate below the display rate. A high-resolution timer
+    // instead of Sleep: explorer.exe runs at the default ~15.6 ms timer tick,
+    // so Sleep(1..15) can swallow one or two 120 Hz vblanks.
+    HANDLE frameTimer = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_MODIFY_STATE | SYNCHRONIZE);
 
     LONG_PTR originalExStyle = 0;
     if (useFade) {
@@ -424,18 +433,29 @@ void DoCustomAnimation(HWND hWnd,
             }
             if (alpha < 1) alpha = 1;
             SetLayeredWindowAttributes(hWnd, 0, alpha, LWA_ALPHA);
-            DwmFlush();
         }
+
+        // One frame per composition in every mode: the update above becomes
+        // visible on the next vblank, at whatever rate DWM is running.
+        DwmFlush();
 
         if (t >= 1.0) break;
 
+        // Cap only when the user asked for fewer fps than DWM delivers. Waits
+        // shorter than a quarter frame are vblank jitter at frameRate ==
+        // refresh rate; sleeping them out could skip a vblank.
         const double now = TimerGetSeconds();
         nextFrameTime = (std::max)(now, nextFrameTime + frameSeconds);
-        const double sleepMs = ((std::min)(endTime, nextFrameTime) - now) * 1000.0;
-        if (sleepMs > 0.5) {
-            Sleep_Original(static_cast<DWORD>(ceil(sleepMs)));
+        const double waitSeconds = (std::min)(endTime, nextFrameTime) - now;
+        if (frameTimer && waitSeconds > (std::max)(0.001, frameSeconds * 0.25)) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>(waitSeconds * 1e7);
+            if (SetWaitableTimer(frameTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                WaitForSingleObject(frameTimer, 100);
+            }
         }
     }
+    if (frameTimer) CloseHandle(frameTimer);
 
     if (usePosition) {
         SetWindowPos(hWnd, NULL, endRect->left, endRect->top,
@@ -619,6 +639,20 @@ bool IsCursorAtMonitorEdge(POINT pt, HMONITOR hMon) {
            pt.x <= mi.rcMonitor.left;
 }
 
+// Explorer handles taskbar z-order itself for fullscreen ("rude") windows and
+// presentations; promoting the taskbar there would cover fullscreen content.
+bool IsFullscreenOrPresentationActive() {
+    QUERY_USER_NOTIFICATION_STATE state{};
+    if (FAILED(SHQueryUserNotificationState(&state))) return false;
+    return state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN ||
+           state == QUNS_PRESENTATION_MODE;
+}
+
+// Taskbar this mod raised to TOPMOST (only touched by the edge thread).
+// Once that taskbar is hidden again it gets its previous, non-topmost state
+// back, so Explorer's own z-order handling resumes.
+HWND g_promotedTaskbar = nullptr;
+
 DWORD WINAPI EdgeCheckThreadProc(LPVOID) {
     // Fast poll so we notice the cursor hitting the edge immediately.
     const DWORD pollInterval = 20;
@@ -632,6 +666,19 @@ DWORD WINAPI EdgeCheckThreadProc(LPVOID) {
     DWORD lastRetryTime = 0;
 
     while (g_edgeCheckRunning) {
+        if (g_promotedTaskbar) {
+            HWND promoted = g_promotedTaskbar;
+            if (!IsWindow(promoted)) {
+                g_promotedTaskbar = nullptr;
+            } else if (IsTaskbarEffectivelyHidden(
+                           promoted, MonitorFromWindow(promoted, MONITOR_DEFAULTTONEAREST))) {
+                SetWindowPos(promoted, HWND_NOTOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                                 SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+                g_promotedTaskbar = nullptr;
+            }
+        }
+
         POINT pt;
         if (GetCursorPos(&pt)) {
             HMONITOR hMon =
@@ -645,7 +692,8 @@ DWORD WINAPI EdgeCheckThreadProc(LPVOID) {
                     if (hTaskbar && IsTaskbarEffectivelyHidden(hTaskbar, hMon)) {
                         PostMessage(hTaskbar, WM_TIMER, 3, 0);
                     } else if (hTaskbar &&
-                               !(GetWindowLongPtr(hTaskbar, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+                               !(GetWindowLongPtr(hTaskbar, GWL_EXSTYLE) & WS_EX_TOPMOST) &&
+                               !IsFullscreenOrPresentationActive()) {
                         // Explorer can unhide the taskbar behind a maximized app.
                         // Promote it only when the pointer is at its visible edge.
                         RECT taskbarRect{};
@@ -653,6 +701,7 @@ DWORD WINAPI EdgeCheckThreadProc(LPVOID) {
                             SetWindowPos(hTaskbar, HWND_TOPMOST, 0, 0, 0, 0,
                                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
                                              SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+                            g_promotedTaskbar = hTaskbar;
                         }
                     }
                     lastRetryTime = now ? now : 1;
