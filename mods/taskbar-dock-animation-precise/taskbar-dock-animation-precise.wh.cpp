@@ -436,9 +436,10 @@ void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity, 
 
     if (g_isBouncing && closestIconIndex != (size_t)-1 &&
         minDistance < (g_settings.effectRadius / 2.0)) {       
-        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - g_bounceStartTime)
-                            .count();
+        // Fractional milliseconds, like the frame time: no 8/9 ms alternation at 120 Hz.
+        double elapsed_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - g_bounceStartTime)
+                                .count();
         double t = std::fmod(elapsed_ms, BOUNCE_PERIOD_MS) / BOUNCE_PERIOD_MS;
         double normalizedWave = std::sin(t * 3.14159);
         bounceScaleFactor = 1.0 + (normalizedWave * BOUNCE_SCALE_AMOUNT);

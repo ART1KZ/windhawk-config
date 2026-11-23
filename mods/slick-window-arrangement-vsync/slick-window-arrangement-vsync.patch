@@ -1,5 +1,5 @@
 diff --git a/upstream.wh.cpp b/slick-window-arrangement-vsync.wh.cpp
-index 52c4c82..6001a12 100644
+index 52c4c82..24ee0fb 100644
 --- a/upstream.wh.cpp
 +++ b/slick-window-arrangement-vsync.wh.cpp
 @@ -1,8 +1,8 @@
@@ -24,7 +24,7 @@ index 52c4c82..6001a12 100644
  #include <memory>
  #include <mutex>
  #include <optional>
-@@ -619,11 +621,121 @@ private:
+@@ -619,11 +621,150 @@ private:
      MoveSnapshot* snapshot[3]{};
  };
  
@@ -49,13 +49,11 @@ index 52c4c82..6001a12 100644
 +    HMODULE self;
 +};
 +
-+DWORD WINAPI SlideFramePumpThread(LPVOID param)
++// The pump loop. It lives in its own function so every local (the shared
++// state, the dcomp handle) is destroyed before the thread exits through
++// FreeLibraryAndExitThread, which runs no destructors.
++static void RunSlideFramePump(const std::shared_ptr<SlideFramePumpState>& state)
 +{
-+    std::unique_ptr<SlideFramePumpParam> pumpParam(static_cast<SlideFramePumpParam*>(param));
-+    const std::shared_ptr<SlideFramePumpState> state = pumpParam->state;
-+    const HMODULE self = pumpParam->self;
-+    pumpParam.reset();
-+
 +    using BoostFunction = HRESULT(WINAPI*)(BOOL);
 +    using WaitFunction = DWORD(WINAPI*)(UINT, const HANDLE*, DWORD);
 +    HMODULE dcomp = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -70,6 +68,8 @@ index 52c4c82..6001a12 100644
 +        }
 +    }
 +
++    ULONGLONG lastPost = 0;
++    ULONGLONG lastProgress = GetTickCount64();
 +    while (!state->stop && !g_uninitializing) {
 +        // One frame per composition. The compositor clock ticks at the real
 +        // (boosted) refresh rate; DwmFlush is the fallback.
@@ -80,11 +80,29 @@ index 52c4c82..6001a12 100644
 +        if (state->stop || g_uninitializing) {
 +            break;
 +        }
-+        // At most one frame message in flight: a busy window thread gets the
-+        // next frame when it is ready instead of a backlog.
-+        if (!state->framePending.exchange(true) &&
-+            !PostMessage(state->hWnd, g_slideFrameRegisteredMessage, 0, 0)) {
++
++        const ULONGLONG now = GetTickCount64();
++        if (!state->framePending.exchange(true)) {
++            // The previous frame was handled: post the next one. At most one
++            // frame message is in flight, so a busy window gets the next
++            // frame when it is ready instead of a backlog.
++            lastProgress = now;
++            if (!PostMessage(state->hWnd, g_slideFrameRegisteredMessage, 0, 0)) {
++                break;
++            }
++            lastPost = now;
++        }
++        else if (now - lastProgress > 1000) {
++            // Hung window thread: stop waking up and release the boost.
 +            break;
++        }
++        else if (now - lastPost > 150) {
++            // A message loop may have removed the frame message without
++            // dispatching it (WM_TIMER could not be lost this way): re-post.
++            if (!PostMessage(state->hWnd, g_slideFrameRegisteredMessage, 0, 0)) {
++                break;
++            }
++            lastPost = now;
 +        }
 +    }
 +
@@ -93,6 +111,16 @@ index 52c4c82..6001a12 100644
 +    }
 +    if (dcomp) {
 +        FreeLibrary(dcomp);
++    }
++}
++
++DWORD WINAPI SlideFramePumpThread(LPVOID param)
++{
++    HMODULE self;
++    {
++        std::unique_ptr<SlideFramePumpParam> pumpParam(static_cast<SlideFramePumpParam*>(param));
++        self = pumpParam->self;
++        RunSlideFramePump(pumpParam->state);
 +    }
 +    g_slideFramePumpThreads--;
 +    // Keeps this DLL loaded until the thread is really gone.
@@ -139,6 +167,7 @@ index 52c4c82..6001a12 100644
          cursorPoint{ cursorX, cursorY }, x((double)x), y((double)y), velocityX(velocityX), velocityY(velocityY), windowMagnet(std::move(windowMagnet)) {
 -        timerId = SetTimer(nullptr, 0, 10, proc);
 +        QueryPerformanceFrequency(&qpcFrequency);
++        QueryPerformanceCounter(&lastFrameTime);
 +
 +        framePump = StartSlideFramePump(hWnd);
 +        if (!framePump) {
@@ -148,7 +177,7 @@ index 52c4c82..6001a12 100644
  
          HMONITOR monitor = MonitorFromPoint(cursorPoint, MONITOR_DEFAULTTONEAREST);
  
-@@ -633,7 +745,19 @@ public:
+@@ -633,7 +774,22 @@ public:
      }
  
      ~WindowSlideTimer() {
@@ -161,6 +190,9 @@ index 52c4c82..6001a12 100644
 +        }
 +    }
 +
++    // Set while OnSlideFrame runs SlideNextFrame (re-entrancy guard).
++    bool inFrame = false;
++
 +    // Lets the pump thread post the next frame.
 +    void FrameHandled() {
 +        if (framePump) {
@@ -169,19 +201,19 @@ index 52c4c82..6001a12 100644
      }
  
      WindowSlideTimer(const WindowSlideTimer&) = delete;
-@@ -660,18 +784,50 @@ public:
+@@ -660,18 +816,52 @@ public:
              }
          }
  
 +        // Real time since the previous frame. The original assumed every timer
 +        // tick lasts 15.6 ms, so irregular ticks (another app raising the timer
 +        // resolution, a busy message loop) made the glide speed up and stutter.
++        // lastFrameTime starts when the slide starts, so the first frame moves
++        // by the real elapsed time too. dt = 0 simply means no movement.
 +        LARGE_INTEGER now;
 +        QueryPerformanceCounter(&now);
-+        double dt = frame == 0 && elapsedSeconds == 0.0
-+            ? kNominalTickSeconds
-+            : (double)(now.QuadPart - lastFrameTime.QuadPart) / (double)qpcFrequency.QuadPart;
-+        dt = std::clamp(dt, 0.001, 0.05);
++        double dt = (double)(now.QuadPart - lastFrameTime.QuadPart) / (double)qpcFrequency.QuadPart;
++        dt = std::clamp(dt, 0.0, 0.05);
 +        lastFrameTime = now;
 +        elapsedSeconds += dt;
 +
@@ -193,12 +225,14 @@ index 52c4c82..6001a12 100644
 +            slidingAnimationSlowdown = 99;
 +        }
 +
-+        // Continuous form of "multiply the velocity by slowdownMultiplier every
-+        // 15.6 ms" with the same total glide distance: v(t) = v0 * exp(-k * t).
++        // The original per 15.6 ms tick: move by v * T, then v *= m. Spread over
++        // real time: after dt the velocity has decayed by m^(dt/T), and the
++        // distance is T * (1 - m^(dt/T)) / (1 - m) times the velocity. At
++        // dt = T this is exactly the original step, so glide length and
++        // curve match upstream at any frame rate.
 +        const double slowdownMultiplier = (100 - slidingAnimationSlowdown) / 100.0;
-+        const double decayRate = (1.0 - slowdownMultiplier) / kNominalTickSeconds;
-+        const double decay = std::exp(-decayRate * dt);
-+        const double travel = (1.0 - decay) / decayRate;
++        const double decay = std::pow(slowdownMultiplier, dt / kNominalTickSeconds);
++        const double travel = kNominalTickSeconds * (1.0 - decay) / (1.0 - slowdownMultiplier);
 +        const double speedBefore = std::hypot(velocityX, velocityY);
 +
          int prevX = (int)x;
@@ -224,7 +258,7 @@ index 52c4c82..6001a12 100644
          }
  
          POINT anchor{ currentX + cursorPoint.x, currentY + cursorPoint.y };
-@@ -712,18 +868,8 @@ public:
+@@ -712,18 +902,8 @@ public:
              }
          }
  
@@ -245,7 +279,7 @@ index 52c4c82..6001a12 100644
  
          if (windowMagnet) {
              int magnetX = currentX;
-@@ -754,11 +900,15 @@ public:
+@@ -754,11 +934,15 @@ public:
          lastCy = rect.bottom - rect.top;
  
          frame++;
@@ -263,7 +297,7 @@ index 52c4c82..6001a12 100644
      int frame = 0;
      POINT cursorPoint;
      RECT workArea;
-@@ -839,6 +989,22 @@ void CALLBACK WindowSlideTimerProc(HWND hWnd, UINT uMsg, UINT_PTR idTimer, DWORD
+@@ -839,6 +1023,39 @@ void CALLBACK WindowSlideTimerProc(HWND hWnd, UINT uMsg, UINT_PTR idTimer, DWORD
      }
  }
  
@@ -276,17 +310,34 @@ index 52c4c82..6001a12 100644
 +    }
 +
 +    auto& timer = it->second;
-+    timer.FrameHandled();
-+    if (!timer.SlideNextFrame(hWnd)) {
++    if (timer.inFrame) {
++        // A nested message loop inside the move delivered the next frame
++        // while this one is still running: skip it, the pump re-posts.
++        return;
++    }
++    timer.inFrame = true;
++    const WindowSlideTimer* const frameTimer = &timer;
++    const bool keepSliding = timer.SlideNextFrame(hWnd);
++
++    // Nested message loops may have killed or replaced this slide meanwhile.
++    it = g_winSlideTimers.find(hWnd);
++    if (it == g_winSlideTimers.end() || &it->second != frameTimer) {
++        return;
++    }
++    it->second.inFrame = false;
++    if (!keepSliding) {
 +        g_winSlideTimers.erase(it);
 +        UnsubclassWindow(hWnd);
++        return;
 +    }
++    // Only now may the pump post the next frame.
++    it->second.FrameHandled();
 +}
 +
  void OnEnterSizeMove(HWND hWnd)
  {
      KillWindowSlideTimer(hWnd);
-@@ -867,6 +1033,7 @@ void OnExitSizeMove(HWND hWnd)
+@@ -867,6 +1084,7 @@ void OnExitSizeMove(HWND hWnd)
              DWORD messagePos = GetMessagePos();
  
              g_winSlideTimers.try_emplace(hWnd,
@@ -294,7 +345,7 @@ index 52c4c82..6001a12 100644
                  WindowSlideTimerProc,
                  GET_X_LPARAM(messagePos) - x,
                  GET_Y_LPARAM(messagePos) - y,
-@@ -1030,6 +1197,11 @@ LRESULT CALLBACK SubclassWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
+@@ -1030,6 +1248,11 @@ LRESULT CALLBACK SubclassWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
              KillWindowSlideTimer(hWnd);
              RemoveWindowSubclass(hWnd, SubclassWndProc, 0);
          }
@@ -306,7 +357,18 @@ index 52c4c82..6001a12 100644
          break;
      }
  
-@@ -1237,6 +1409,12 @@ void Wh_ModUninit()
+@@ -1179,6 +1402,10 @@ BOOL Wh_ModInit()
+ {
+     Wh_Log(L"Init");
+ 
++    // If a frame pump outlived a previous unload, this DLL instance stayed
++    // loaded with the flag still set; a re-enable must not stay inert.
++    g_uninitializing = false;
++
+     LoadSettings();
+ 
+     HMODULE hUser32 = LoadLibrary(L"user32.dll");
+@@ -1237,6 +1464,12 @@ void Wh_ModUninit()
      while (g_hookRefCount > 0) {
          Sleep(200);
      }
