@@ -8,6 +8,7 @@
 | `taskbar-autohide-instant-show` | `taskbar-autohide-instant-show-timing` | ваши правки `_timing`/`_zorder` + кадры по `DwmFlush` без `Sleep`, ранний буст |
 | `slick-window-arrangement` | `slick-window-arrangement-vsync` | скольжение окон по кадрам композиции и реальному времени |
 | `taskbar-dock-animation` | `taskbar-dock-animation-precise` | время кадра без округления до миллисекунд |
+| `taskbar-auto-hide-when-maximized` | `taskbar-auto-hide-when-maximized-fg` | в режиме «только активное окно» список Alt+Tab, панель, «Пуск» и поиск не переключают состояние панели |
 
 Подробности — в `mods/<id>/README.md`.
 
@@ -52,7 +53,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-fork.ps1 -Fo
 ## 3. Рекомендованные настройки
 
 - **Частота экрана:** на зарядке ставьте фиксированные 120 Гц. При динамической частоте Windows держит DXGI-цепочки на 60 Гц, и анимации windows-animations, которые идут через composition swap chain (видеокарта), упираются в 60 FPS. CPU-путь форк при этом ускоряет до 120 Гц. Если важна плавность именно при динамической частоте, попробуйте `gpu_acceleration=0`.
-- **taskbar-auto-hide-when-maximized:** `mode=maximized`, `foregroundWindowOnly=0`. С `foregroundWindowOnly=1` панель мигает при каждом Alt+Tab. Подробности в `mods/taskbar-autohide-instant-show-timing/HIDE-LOGIC.md`.
+- **taskbar-auto-hide-when-maximized (форк `-fg`):** `mode=intersected`, `foregroundWindowOnly=1`. Панель прячется, только если активное окно развёрнуто или заходит на неё. Подробности и разбор других сочетаний — в `mods/taskbar-autohide-instant-show-timing/HIDE-LOGIC.md`.
 - **instant-show (форк):** `hideDelay` 250–400 мс вместо 1 (тоже из HIDE-LOGIC), `frameRate=120`.
 - **taskbar-dock-animation (форк):** `LerpSpeed=60` вместо 36 (исследование, раздел 5).
 - **file-explorer-content-animation:** `fade=0` (известный глюк при первом открытии Проводника).

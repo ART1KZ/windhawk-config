@@ -1,6 +1,6 @@
 . "$PSScriptRoot\_helpers.ps1"
 
-$forks = 'windows-animations-drr', 'taskbar-autohide-instant-show-timing', 'slick-window-arrangement-vsync', 'taskbar-dock-animation-precise'
+$forks = 'windows-animations-drr', 'taskbar-autohide-instant-show-timing', 'slick-window-arrangement-vsync', 'taskbar-dock-animation-precise', 'taskbar-auto-hide-when-maximized-fg'
 
 function Get-ForkSource {
     param([string]$Fork)

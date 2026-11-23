@@ -173,6 +173,7 @@ function Get-ForkOrigins {
         'taskbar-autohide-instant-show-timing' = 'taskbar-autohide-instant-show'
         'slick-window-arrangement-vsync'       = 'slick-window-arrangement'
         'taskbar-dock-animation-precise'       = 'taskbar-dock-animation'
+        'taskbar-auto-hide-when-maximized-fg'  = 'taskbar-auto-hide-when-maximized'
     }
 }
 
