@@ -25,6 +25,13 @@ finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
 
+# Without -Destination, backup.ps1 writes to <repo>\backup (PowerShell 5.1: $PSScriptRoot is empty in param defaults)
+$defaultReg = Join-Path $RepoRoot 'backup\windhawk.reg'
+$before = if (Test-Path $defaultReg) { (Get-Item $defaultReg).LastWriteTimeUtc } else { [datetime]::MinValue }
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$RepoRoot\scripts\backup.ps1" | Out-Null
+Assert-True ($LASTEXITCODE -in 0, 2) "backup.ps1 without -Destination exit code 0 or 2, got $LASTEXITCODE"
+Assert-True ((Test-Path $defaultReg) -and (Get-Item $defaultReg).LastWriteTimeUtc -gt $before) 'default destination <repo>\backup\windhawk.reg refreshed'
+
 # Find-PersonalData reads UTF-16LE .reg files and finds the current user name
 $tmp2 = New-TempDir -Prefix 'wh-pd'
 try {

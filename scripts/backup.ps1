@@ -8,10 +8,12 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Destination = (Join-Path (Split-Path $PSScriptRoot -Parent) 'backup'),
+    [string]$Destination,
     [switch]$Commit
 )
 $ErrorActionPreference = 'Stop'
+# Resolved here, not in param(): Windows PowerShell 5.1 leaves $PSScriptRoot empty in parameter defaults.
+if (-not $Destination) { $Destination = Join-Path (Split-Path $PSScriptRoot -Parent) 'backup' }
 . "$PSScriptRoot\Windhawk.Common.ps1"
 
 $paths = Get-WindhawkPaths
