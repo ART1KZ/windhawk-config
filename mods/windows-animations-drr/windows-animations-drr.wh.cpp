@@ -1269,11 +1269,149 @@ static DWORD GetDynamicRefreshCeiling(HWND window) {
     return 0;
 }
 
+// The refresh rate animations should pace to, per monitor. Under Dynamic
+// Refresh Rate the boostable ceiling (e.g. 120 Hz) is returned and *boostable
+// is set; with a fixed mode (DRR off) the current mode's rate is returned, so
+// the compositor clock still aligns frames to vblank. QueryDisplayConfig is
+// not free, and Fn+R / AC<->battery can switch 60<->120 at any time, so the
+// answer is cached briefly instead of queried per animation or forever.
+constexpr ULONGLONG kRefreshCacheTtlMs = 2000;
+struct RefreshCacheEntry {
+    HMONITOR monitor = nullptr;
+    ULONGLONG tick = 0;
+    DWORD hz = 0;
+    bool boostable = false;
+};
+static std::mutex g_refreshCacheMutex;
+static RefreshCacheEntry g_refreshCache[4];
+
+static DWORD GetAnimationRefreshHz(HWND window, bool* boostable) {
+    *boostable = false;
+    const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    if (!monitor) return 0;
+    const ULONGLONG now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lock(g_refreshCacheMutex);
+        for (const auto& entry : g_refreshCache) {
+            if (entry.monitor == monitor && now - entry.tick < kRefreshCacheTtlMs) {
+                *boostable = entry.boostable;
+                return entry.hz;
+            }
+        }
+    }
+
+    DWORD hz = GetDynamicRefreshCeiling(window);
+    const bool canBoost = hz != 0;
+    if (!hz) {
+        MONITORINFOEXW monitorInfo{};
+        monitorInfo.cbSize = sizeof(monitorInfo);
+        DEVMODEW mode{};
+        mode.dmSize = sizeof(mode);
+        if (GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO*>(&monitorInfo)) &&
+            EnumDisplaySettingsW(monitorInfo.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+            mode.dmDisplayFrequency >= 24 && mode.dmDisplayFrequency <= 1000) {
+            hz = mode.dmDisplayFrequency;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_refreshCacheMutex);
+        RefreshCacheEntry* slot = &g_refreshCache[0];
+        for (auto& entry : g_refreshCache) {
+            if (entry.monitor == monitor) { slot = &entry; break; }
+            if (entry.tick < slot->tick) slot = &entry;
+        }
+        *slot = RefreshCacheEntry{monitor, now, hz, canBoost};
+    }
+    *boostable = canBoost;
+    return hz;
+}
+
+// Delayed release of compositor-clock boosts. Every successful boost(TRUE) is
+// paired with exactly one boost(FALSE), issued kBoostLingerMs after the last
+// animation of a burst ends. Back-to-back animations (Win+D, several
+// minimizes) keep the panel boosted instead of bouncing 60<->120 Hz.
+namespace RefreshBoost {
+using BoostFunction = HRESULT(WINAPI*)(BOOL);
+constexpr LONGLONG kBoostLingerMs = 250;
+
+static std::mutex g_mutex;
+static PTP_TIMER g_timer = nullptr;
+static LONG g_outstanding = 0;
+static BoostFunction g_boost = nullptr;
+static bool g_shutdown = false;
+
+static void ReleaseNow(BoostFunction boost, LONG count) {
+    for (LONG i = 0; i < count && boost; ++i) boost(FALSE);
+}
+
+static VOID CALLBACK OnLingerElapsed(PTP_CALLBACK_INSTANCE, PVOID, PTP_TIMER) {
+    LONG count = 0;
+    BoostFunction boost = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        count = g_outstanding;
+        g_outstanding = 0;
+        boost = g_boost;
+    }
+    ReleaseNow(boost, count);
+}
+
+static void ReleaseLater(BoostFunction boost) {
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_boost = boost;
+        if (!g_shutdown && !g_timer) {
+            g_timer = CreateThreadpoolTimer(OnLingerElapsed, nullptr, nullptr);
+        }
+        if (!g_shutdown && g_timer) {
+            ++g_outstanding;
+            ULARGE_INTEGER due{};
+            due.QuadPart = static_cast<ULONGLONG>(-kBoostLingerMs * 10000LL);
+            FILETIME dueTime{due.LowPart, due.HighPart};
+            // Re-arming restarts the linger, so a burst is released once, at its end.
+            SetThreadpoolTimer(g_timer, &dueTime, 0, 0);
+            return;
+        }
+    }
+    ReleaseNow(boost, 1);
+}
+
+// Called from Wh_ModUninit after the animation workers are joined: cancel the
+// pending linger, wait for a running callback, then release what is left so
+// no boost outlives the mod and no callback runs in an unloaded DLL.
+static void Shutdown() {
+    PTP_TIMER timer = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_shutdown = true;
+        timer = g_timer;
+        g_timer = nullptr;
+    }
+    if (timer) {
+        SetThreadpoolTimer(timer, nullptr, 0, 0);
+        WaitForThreadpoolTimerCallbacks(timer, TRUE);
+        CloseThreadpoolTimer(timer);
+    }
+    LONG count = 0;
+    BoostFunction boost = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        count = g_outstanding;
+        g_outstanding = 0;
+        boost = g_boost;
+    }
+    ReleaseNow(boost, count);
+}
+}  // namespace RefreshBoost
+
 // Windows counts each boost request. Pair every successful request with a
-// release so simultaneous animations can end independently.
+// (delayed) release so simultaneous animations can end independently.
 class ScopedAnimationCompositorClock {
 public:
     explicit ScopedAnimationCompositorClock(HWND window) {
+        // dcomp.dll is a static import of this mod (DCompositionCreateDevice),
+        // so it is always loaded wherever the mod runs.
         const HMODULE module = GetModuleHandleW(L"dcomp.dll");
         if (!module) return;
 
@@ -1283,17 +1421,23 @@ public:
             GetProcAddress(module, "DCompositionWaitForCompositorClock"));
         if (!boost_ || !wait_) return;
 
-        const DWORD target = GetDynamicRefreshCeiling(window);
+        bool boostable = false;
+        const DWORD target = GetAnimationRefreshHz(window, &boostable);
         if (!target) return;
 
         clockEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (clockEvent_ && SUCCEEDED(boost_(TRUE))) {
-            refreshHz_ = target;
+        if (!clockEvent_) return;
+        if (boostable) {
+            // Without a granted boost the panel stays at the DRR base rate,
+            // so pacing to the ceiling would be wrong: keep upstream pacing.
+            if (FAILED(boost_(TRUE))) return;
+            boosted_ = true;
         }
+        refreshHz_ = target;
     }
 
     ~ScopedAnimationCompositorClock() {
-        if (refreshHz_) boost_(FALSE);
+        if (boosted_) RefreshBoost::ReleaseLater(boost_);
         if (clockEvent_) CloseHandle(clockEvent_);
     }
 
@@ -1303,7 +1447,10 @@ public:
     DWORD RefreshHz() const { return refreshHz_; }
 
     bool WaitForNextFrame() const {
-        return wait_(1, &clockEvent_, 34) == WAIT_OBJECT_0 + 1;
+        // About two frame intervals: a missed tick costs at most one frame.
+        const DWORD timeoutMs =
+            std::max<DWORD>(10u, 2000u / std::max<DWORD>(refreshHz_, 1u));
+        return wait_(1, &clockEvent_, timeoutMs) == WAIT_OBJECT_0 + 1;
     }
 
 private:
@@ -1313,6 +1460,7 @@ private:
     BoostFunction boost_ = nullptr;
     WaitFunction wait_ = nullptr;
     HANDLE clockEvent_ = nullptr;
+    bool boosted_ = false;
     DWORD refreshHz_ = 0;
 };
 
@@ -10276,10 +10424,13 @@ public:
                 DispatchMessageW(&msg);
             }
             if (!data->isClosing) TryReverseToWantedDirection(qpcFreq, qpcStart);
-            // Composition swap chains keep their own frame-latency wait.
-            // Layered CPU frames can use the real clock instead of legacy vblank.
+            // Composition swap chains keep their own DXGI frame-latency wait
+            // (adding a clock wait after it would push every present one more
+            // vblank out). Layered CPU and layered GPU frames are paced on the
+            // compositor clock, which is phase-locked to vblank, instead of a
+            // free-running timer that drifts against DWM's cadence.
             const bool waitForClock =
-                boostedRefreshHz && !usingGpuBackend && hasPresentedFrame;
+                boostedRefreshHz && !reserveGpuFrameSlot && hasPresentedFrame;
             const bool waitForFramePacing =
                 reserveGpuFrameSlot || refreshDeadlinePacing || waitForClock;
             const LONGLONG pacingWaitStart =
@@ -14619,4 +14770,6 @@ void Wh_ModUninit() {
     }
     CloseSharedEffectShuffleState();
     CloseSharedState();
+    // Workers are joined: drain delayed boost releases before the DLL unloads.
+    RefreshBoost::Shutdown();
 }
