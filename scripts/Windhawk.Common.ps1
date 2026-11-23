@@ -97,3 +97,34 @@ function Get-ModLibraryMap {
     }
     return $map
 }
+
+function Test-ModNeeds32Bit {
+    # Empty Architecture means "all architectures"; on x64 Windows that includes 32-bit (x86) processes.
+    param([string]$Architecture)
+    if (-not $Architecture) { return $true }
+    return @($Architecture -split '[\s,|;]+' | Where-Object { $_ -ieq 'x86' }).Count -gt 0
+}
+
+function Test-WindhawkBackup {
+    # Returns the ids of mods whose LibraryFileName DLL is missing from the backup (empty = complete).
+    param([Parameter(Mandatory)][string]$BackupPath)
+
+    $missing = @()
+    foreach ($e in Get-ModRegistryEntries -RegFile (Join-Path $BackupPath 'windhawk.reg')) {
+        if (-not $e.LibraryFileName) { continue }
+        $folders = @('64')
+        if (Test-ModNeeds32Bit -Architecture $e.Architecture) { $folders += '32' }
+        foreach ($f in $folders) {
+            if (-not (Test-Path -LiteralPath (Join-Path $BackupPath "Engine\Mods\$f\$($e.LibraryFileName)"))) {
+                $missing += $e.ModId
+                break
+            }
+        }
+    }
+    return $missing
+}
+
+function Test-IsAdministrator {
+    $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
