@@ -22,3 +22,8 @@ Assert-True ($out -match 'Exclude = TextInputHost\.exe\|ShellExperienceHost\.exe
 # 3. Unknown fork: refused
 $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Fork 'no-such-fork' -DryRun 2>&1 | Out-String
 Assert-True ($LASTEXITCODE -eq 2) "unknown fork exits 2, got $LASTEXITCODE"
+
+# 4. -Fork a,b through powershell -File arrives as ONE string; both forks must still be planned
+$out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Fork 'taskbar-dock-animation-precise,windows-animations-drr' -DryRun 2>&1 | Out-String
+Assert-True ($LASTEXITCODE -eq 0) "comma-separated -Fork via -File exits 0, got $LASTEXITCODE`: $out"
+Assert-True ($out -match '== local@taskbar-dock-animation-precise' -and $out -match '== local@windows-animations-drr') 'both forks from a comma-separated -Fork are planned'

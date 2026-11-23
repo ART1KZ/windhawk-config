@@ -29,6 +29,9 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Windhawk.Common.ps1"
 
+# powershell -File passes "-Fork a,b" as ONE string, not an array (also in the UAC re-launch).
+$Fork = @($Fork | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
 $repo = Split-Path $PSScriptRoot -Parent
 $paths = Get-WindhawkPaths
 if (-not (Test-Path -LiteralPath (Join-Path $paths.InstallDir 'windhawk.exe'))) {
