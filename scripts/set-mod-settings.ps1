@@ -22,7 +22,8 @@ $ErrorActionPreference = 'Stop'
 
 $mods = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Windhawk\Engine\Mods'
 # powershell -File passes "-Set a,b" as ONE string, not an array (also in the UAC re-launch).
-$items = @($Set | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+# Only a comma followed by another "<mod>:<name>=" starts a new item, so values may contain commas.
+$items = @($Set | ForEach-Object { $_ -split ',(?=\s*[^:=,]+:[^=,]+=)' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 $changes = @()
 foreach ($item in $items) {
@@ -36,8 +37,17 @@ foreach ($item in $items) {
     $item = Get-Item -LiteralPath $settingsKey
     if ($item.Property -notcontains $name) { Write-Host "Mod '$mod' has no setting '$name'."; exit 2 }
     $kind = $item.GetValueKind($name)
-    $type = if ($kind -eq [Microsoft.Win32.RegistryValueKind]::DWord) { 'DWord' } else { 'String' }
-    if ($type -eq 'DWord' -and $value -notmatch '^-?\d+$') { Write-Host "Setting '${mod}:${name}' is a number; got '$value'."; exit 2 }
+    $type = switch ($kind) {
+        ([Microsoft.Win32.RegistryValueKind]::DWord) { 'DWord' }
+        ([Microsoft.Win32.RegistryValueKind]::String) { 'String' }
+        default { $null }
+    }
+    if (-not $type) { Write-Host "Setting '${mod}:${name}' has registry type $kind; only DWORD and string settings are supported."; exit 2 }
+    $number = 0
+    if ($type -eq 'DWord' -and -not [int]::TryParse($value, [ref]$number)) {
+        Write-Host "Setting '${mod}:${name}' is a 32-bit number; got '$value'."
+        exit 2
+    }
     $changes += [pscustomobject]@{ Mod = $mod; Name = $name; Old = $item.GetValue($name); New = $value; Type = $type; Key = $settingsKey }
 }
 

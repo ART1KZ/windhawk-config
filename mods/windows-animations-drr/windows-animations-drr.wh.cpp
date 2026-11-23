@@ -5212,8 +5212,8 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
     } guard{hWnd, needsFullExplorerRepair};
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     // Request the boosted refresh rate (and pay any QueryDisplayConfig cache
-    // miss) now, while the ghost is set up and the first DwmFlush waits,
-    // instead of after the first frame.
+    // miss) before the ghost setup, so the boost is already ramping during
+    // the first DwmFlush wait instead of starting after the first frame.
     ScopedAnimationCompositorClock compositorClock(hWnd);
     RECT winRect;
     if (g_unloading.load(std::memory_order_relaxed) || !IsWindow(hWnd) || !IsAppMainWindow(hWnd, true) || !GetWindowRect(hWnd, &winRect)) {
@@ -5370,9 +5370,12 @@ void CALLBACK ForegroundEventProc(HWINEVENTHOOK, DWORD event, HWND hWnd,
     int durationMs = g_switchDurationMs.load(std::memory_order_relaxed);
     // Quick Alt+Tab tap (switcher barely shown, e.g. toggling between two
     // windows): keep the effect but make it short so it never feels late.
-    const DWORD sessionMs = (altTabStartTick && dwmsEventTime)
-        ? dwmsEventTime - altTabStartTick : MAXDWORD;
-    if (!swsSelection && sessionMs < AnimConstants::kQuickAltTabMs) {
+    // Signed: a session started by this very activation (Explorer race
+    // fallback, Alt+F4 with Alt held) can be stamped slightly after the event.
+    const LONG sessionMs = (altTabStartTick && dwmsEventTime)
+        ? (LONG)(dwmsEventTime - altTabStartTick) : -1;
+    if (!swsSelection && sessionMs > 0 &&
+        sessionMs < (LONG)AnimConstants::kQuickAltTabMs) {
         durationMs = (std::min)(durationMs, AnimConstants::kQuickAltTabDurationMs);
     }
     auto* data = new (std::nothrow)

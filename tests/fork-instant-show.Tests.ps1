@@ -47,4 +47,4 @@ Assert-True ($guard -match 'QUNS_RUNNING_D3D_FULL_SCREEN' -and $guard -match 'QU
 
 # Docs
 $hideLogic = [IO.File]::ReadAllText((Join-Path $dir 'HIDE-LOGIC.md'))
-Assert-True ($hideLogic -match 'mode=maximized' -and $hideLogic -match 'foregroundWindowOnly=1') 'instant-show: HIDE-LOGIC recommends foreground-only together with mode=maximized'
+Assert-True ($hideLogic -match '`mode=maximized`' -and $hideLogic -match '\*\* `foregroundWindowOnly=0`') 'instant-show: HIDE-LOGIC recommends mode=maximized with all windows (foreground-only flickers on Alt+Tab)'

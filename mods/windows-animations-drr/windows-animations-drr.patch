@@ -1,5 +1,5 @@
 diff --git a/upstream.wh.cpp b/windows-animations-drr.wh.cpp
-index e1b2b72..207b554 100644
+index e1b2b72..5a833ff 100644
 --- a/upstream.wh.cpp
 +++ b/windows-animations-drr.wh.cpp
 @@ -1,8 +1,8 @@
@@ -399,8 +399,8 @@ index e1b2b72..207b554 100644
      } guard{hWnd, needsFullExplorerRepair};
      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 +    // Request the boosted refresh rate (and pay any QueryDisplayConfig cache
-+    // miss) now, while the ghost is set up and the first DwmFlush waits,
-+    // instead of after the first frame.
++    // miss) before the ghost setup, so the boost is already ramping during
++    // the first DwmFlush wait instead of starting after the first frame.
 +    ScopedAnimationCompositorClock compositorClock(hWnd);
      RECT winRect;
      if (g_unloading.load(std::memory_order_relaxed) || !IsWindow(hWnd) || !IsAppMainWindow(hWnd, true) || !GetWindowRect(hWnd, &winRect)) {
@@ -469,16 +469,19 @@ index e1b2b72..207b554 100644
      {
          std::lock_guard<std::mutex> lock(g_StateMutex);
          if (!g_AnimActive.insert(hWnd).second) {
-@@ -5044,10 +5367,16 @@ void CALLBACK ForegroundEventProc(HWINEVENTHOOK, DWORD event, HWND hWnd,
+@@ -5044,10 +5367,19 @@ void CALLBACK ForegroundEventProc(HWINEVENTHOOK, DWORD event, HWND hWnd,
                 static_cast<unsigned long>(dwmsEventTime
                     ? preparedTick - dwmsEventTime : 0));
      }
 +    int durationMs = g_switchDurationMs.load(std::memory_order_relaxed);
 +    // Quick Alt+Tab tap (switcher barely shown, e.g. toggling between two
 +    // windows): keep the effect but make it short so it never feels late.
-+    const DWORD sessionMs = (altTabStartTick && dwmsEventTime)
-+        ? dwmsEventTime - altTabStartTick : MAXDWORD;
-+    if (!swsSelection && sessionMs < AnimConstants::kQuickAltTabMs) {
++    // Signed: a session started by this very activation (Explorer race
++    // fallback, Alt+F4 with Alt held) can be stamped slightly after the event.
++    const LONG sessionMs = (altTabStartTick && dwmsEventTime)
++        ? (LONG)(dwmsEventTime - altTabStartTick) : -1;
++    if (!swsSelection && sessionMs > 0 &&
++        sessionMs < (LONG)AnimConstants::kQuickAltTabMs) {
 +        durationMs = (std::min)(durationMs, AnimConstants::kQuickAltTabDurationMs);
 +    }
      auto* data = new (std::nothrow)
@@ -489,7 +492,7 @@ index e1b2b72..207b554 100644
      if (!data || !StartWorkerThread(SwitchingAnimThread, data)) {
          Wh_Log(L"Switch animation worker failed hwnd=%p", hWnd);
          // The repair helper itself upgrades active AccentBlur to full repair.
-@@ -10082,6 +10411,12 @@ public:
+@@ -10082,6 +10414,12 @@ public:
          return true;
      }
      void RunLoop() {
@@ -502,7 +505,7 @@ index e1b2b72..207b554 100644
          LARGE_INTEGER qpcFreq, qpcStart, qpcNow;
          QueryPerformanceFrequency(&qpcFreq);
          QueryPerformanceCounter(&qpcStart);
-@@ -10155,8 +10490,15 @@ public:
+@@ -10155,8 +10493,15 @@ public:
                  DispatchMessageW(&msg);
              }
              if (!data->isClosing) TryReverseToWantedDirection(qpcFreq, qpcStart);
@@ -519,7 +522,7 @@ index e1b2b72..207b554 100644
              const LONGLONG pacingWaitStart =
                  telemetryEnabled && waitForFramePacing ? []() {
                      LARGE_INTEGER counter{};
-@@ -10167,8 +10509,13 @@ public:
+@@ -10167,8 +10512,13 @@ public:
                  RecordTelemetryFrameSample(pacingWaitStart, false);
                  break;
              }
@@ -534,7 +537,7 @@ index e1b2b72..207b554 100644
              }
              // A minimize/restore request can reverse while the worker is
              // sleeping for the next refresh. Apply it before calculating this
-@@ -10252,11 +10599,19 @@ public:
+@@ -10252,11 +10602,19 @@ public:
                  // refresh timer only limits how often frames are submitted.
                  FlushDwmOrYield();
              }
@@ -555,7 +558,7 @@ index e1b2b72..207b554 100644
                  if (nextFrameDeadline <= afterPresent.QuadPart) {
                      // Rendering already consumed this deadline. Discard all
                      // missed slots and rebase to completion time so a slow
-@@ -10271,7 +10626,7 @@ public:
+@@ -10271,7 +10629,7 @@ public:
                  if (!data->isClosing && TryReverseToWantedDirection(qpcFreq, qpcStart)) continue;
                  break;
              }
@@ -564,7 +567,7 @@ index e1b2b72..207b554 100644
                  (!presentingFirstFrame || !firstFrameDwmSynchronized)) {
                  FlushDwmOrYield();
              }
-@@ -14492,4 +14847,7 @@ void Wh_ModUninit() {
+@@ -14492,4 +14850,7 @@ void Wh_ModUninit() {
      }
      CloseSharedEffectShuffleState();
      CloseSharedState();

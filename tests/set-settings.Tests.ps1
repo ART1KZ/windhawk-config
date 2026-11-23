@@ -25,3 +25,12 @@ Assert-True ($r.ExitCode -eq 2) "malformed item exits 2, got $($r.ExitCode)"
 # 3. A new setting name (not in the registry yet) is refused: typos must not silently create keys
 $r = Invoke-Set @('-Set', 'taskbar-auto-hide-when-maximized:foregroundWindowOnlyTypo=1', '-DryRun')
 Assert-True ($r.ExitCode -eq 2) "unknown setting name exits 2, got $($r.ExitCode)"
+
+# 4. A value may contain commas (list-like string settings): only ",<mod>:<name>=" starts a new item
+$r = Invoke-Set @('-Set', 'taskbar-auto-hide-when-maximized:mode=a,b', '-DryRun')
+Assert-True ($r.ExitCode -eq 0) "comma inside a value exits 0, got $($r.ExitCode): $($r.Output)"
+Assert-True ($r.Output -match "mode: '.*' -> 'a,b' \(String\)") 'comma kept inside the value'
+
+# 5. A number outside the DWORD (int) range is refused before anything is written
+$r = Invoke-Set @('-Set', 'taskbar-auto-hide-when-maximized:mode=maximized,taskbar-auto-hide-when-maximized:foregroundWindowOnly=3000000000', '-DryRun')
+Assert-True ($r.ExitCode -eq 2) "out-of-range number exits 2 during validation, got $($r.ExitCode)"
