@@ -6,8 +6,9 @@ function Get-ForkSource { param([string]$Fork) Join-Path $RepoRoot "mods\$Fork\$
 $wa = [IO.File]::ReadAllText((Get-ForkSource 'windows-animations-drr'))
 $waitForClock = [regex]::Match($wa, 'const bool waitForClock\s*=([^;]+);').Groups[1].Value
 Assert-True ($waitForClock -ne '') 'windows-animations: waitForClock statement found'
-Assert-True ($waitForClock -notmatch 'usingGpuBackend') 'windows-animations: layered GPU frames are clock-paced too (no usingGpuBackend exclusion)'
-Assert-True ($waitForClock -match 'reserveGpuFrameSlot') 'windows-animations: composition swap chains keep their DXGI frame-latency pacing'
+Assert-True ($waitForClock -match '!usingGpuBackend') 'windows-animations: GPU frames are not clock-paced (they are vblank-paced already; a second wait halves the rate)'
+Assert-True ($wa -match 'else if \(waitForClock && !observedClockTick\)') 'windows-animations: a missed clock tick falls back to DwmFlush'
+Assert-True ($wa -match 'nextFrameDeadline = afterPresent\.QuadPart \+ frameIntervalTicks;') 'windows-animations: fallback deadline rebased after a clock-paced frame'
 Assert-True ($wa -match 'static DWORD GetAnimationRefreshHz\(') 'windows-animations: refresh lookup with fixed-rate fallback'
 Assert-True ($wa -match 'kRefreshCacheTtlMs') 'windows-animations: refresh rate cached with a TTL'
 Assert-True ($wa -match 'CreateThreadpoolTimer' -and $wa -match 'WaitForThreadpoolTimerCallbacks') 'windows-animations: boost released after a linger, timer drained on uninit'

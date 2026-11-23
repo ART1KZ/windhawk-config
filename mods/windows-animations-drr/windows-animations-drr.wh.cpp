@@ -10424,13 +10424,13 @@ public:
                 DispatchMessageW(&msg);
             }
             if (!data->isClosing) TryReverseToWantedDirection(qpcFreq, qpcStart);
-            // Composition swap chains keep their own DXGI frame-latency wait
-            // (adding a clock wait after it would push every present one more
-            // vblank out). Layered CPU and layered GPU frames are paced on the
-            // compositor clock, which is phase-locked to vblank, instead of a
-            // free-running timer that drifts against DWM's cadence.
+            // Only layered CPU frames wait for the compositor clock. GPU frames
+            // are already vblank-paced: composition swap chains by their DXGI
+            // frame-latency wait, layered GPU closes by the DwmFlush after each
+            // present. A clock wait on top of either is a second wait per frame
+            // and halves the frame rate.
             const bool waitForClock =
-                boostedRefreshHz && !reserveGpuFrameSlot && hasPresentedFrame;
+                boostedRefreshHz && !usingGpuBackend && hasPresentedFrame;
             const bool waitForFramePacing =
                 reserveGpuFrameSlot || refreshDeadlinePacing || waitForClock;
             const LONGLONG pacingWaitStart =
@@ -10446,6 +10446,10 @@ public:
             const bool observedClockTick = waitForClock && compositorClock.WaitForNextFrame();
             if (refreshDeadlinePacing && !observedClockTick) {
                 WaitForRefreshDeadline();
+            } else if (waitForClock && !observedClockTick) {
+                // Missed tick and no deadline timer left: keep DWM's cadence
+                // instead of rendering frames DWM can never show.
+                FlushDwmOrYield();
             }
             // A minimize/restore request can reverse while the worker is
             // sleeping for the next refresh. Apply it before calculating this
@@ -10534,7 +10538,14 @@ public:
             if (refreshDeadlinePacing) {
                 LARGE_INTEGER afterPresent{};
                 QueryPerformanceCounter(&afterPresent);
-                nextFrameDeadline += frameIntervalTicks;
+                if (observedClockTick) {
+                    // The clock paced this frame. Rebase the fallback deadline
+                    // so it can't run ahead of a faster clock and later stall
+                    // a frame after a single missed tick.
+                    nextFrameDeadline = afterPresent.QuadPart + frameIntervalTicks;
+                } else {
+                    nextFrameDeadline += frameIntervalTicks;
+                }
                 if (nextFrameDeadline <= afterPresent.QuadPart) {
                     // Rendering already consumed this deadline. Discard all
                     // missed slots and rebase to completion time so a slow

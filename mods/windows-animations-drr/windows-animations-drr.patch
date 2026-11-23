@@ -1,5 +1,5 @@
 diff --git a/upstream.wh.cpp b/windows-animations-drr.wh.cpp
-index e1b2b72..3b5d8ac 100644
+index e1b2b72..2fa46f4 100644
 --- a/upstream.wh.cpp
 +++ b/windows-animations-drr.wh.cpp
 @@ -1,8 +1,8 @@
@@ -317,20 +317,20 @@ index e1b2b72..3b5d8ac 100644
                  DispatchMessageW(&msg);
              }
              if (!data->isClosing) TryReverseToWantedDirection(qpcFreq, qpcStart);
-+            // Composition swap chains keep their own DXGI frame-latency wait
-+            // (adding a clock wait after it would push every present one more
-+            // vblank out). Layered CPU and layered GPU frames are paced on the
-+            // compositor clock, which is phase-locked to vblank, instead of a
-+            // free-running timer that drifts against DWM's cadence.
++            // Only layered CPU frames wait for the compositor clock. GPU frames
++            // are already vblank-paced: composition swap chains by their DXGI
++            // frame-latency wait, layered GPU closes by the DwmFlush after each
++            // present. A clock wait on top of either is a second wait per frame
++            // and halves the frame rate.
 +            const bool waitForClock =
-+                boostedRefreshHz && !reserveGpuFrameSlot && hasPresentedFrame;
++                boostedRefreshHz && !usingGpuBackend && hasPresentedFrame;
              const bool waitForFramePacing =
 -                reserveGpuFrameSlot || refreshDeadlinePacing;
 +                reserveGpuFrameSlot || refreshDeadlinePacing || waitForClock;
              const LONGLONG pacingWaitStart =
                  telemetryEnabled && waitForFramePacing ? []() {
                      LARGE_INTEGER counter{};
-@@ -10167,7 +10443,8 @@ public:
+@@ -10167,8 +10443,13 @@ public:
                  RecordTelemetryFrameSample(pacingWaitStart, false);
                  break;
              }
@@ -338,9 +338,14 @@ index e1b2b72..3b5d8ac 100644
 +            const bool observedClockTick = waitForClock && compositorClock.WaitForNextFrame();
 +            if (refreshDeadlinePacing && !observedClockTick) {
                  WaitForRefreshDeadline();
++            } else if (waitForClock && !observedClockTick) {
++                // Missed tick and no deadline timer left: keep DWM's cadence
++                // instead of rendering frames DWM can never show.
++                FlushDwmOrYield();
              }
              // A minimize/restore request can reverse while the worker is
-@@ -10252,6 +10529,7 @@ public:
+             // sleeping for the next refresh. Apply it before calculating this
+@@ -10252,11 +10533,19 @@ public:
                  // refresh timer only limits how often frames are submitted.
                  FlushDwmOrYield();
              }
@@ -348,7 +353,20 @@ index e1b2b72..3b5d8ac 100644
              RecordTelemetryFrameSample(renderStartTick, true);
              if (refreshDeadlinePacing) {
                  LARGE_INTEGER afterPresent{};
-@@ -10271,7 +10549,7 @@ public:
+                 QueryPerformanceCounter(&afterPresent);
+-                nextFrameDeadline += frameIntervalTicks;
++                if (observedClockTick) {
++                    // The clock paced this frame. Rebase the fallback deadline
++                    // so it can't run ahead of a faster clock and later stall
++                    // a frame after a single missed tick.
++                    nextFrameDeadline = afterPresent.QuadPart + frameIntervalTicks;
++                } else {
++                    nextFrameDeadline += frameIntervalTicks;
++                }
+                 if (nextFrameDeadline <= afterPresent.QuadPart) {
+                     // Rendering already consumed this deadline. Discard all
+                     // missed slots and rebase to completion time so a slow
+@@ -10271,7 +10560,7 @@ public:
                  if (!data->isClosing && TryReverseToWantedDirection(qpcFreq, qpcStart)) continue;
                  break;
              }
@@ -357,7 +375,7 @@ index e1b2b72..3b5d8ac 100644
                  (!presentingFirstFrame || !firstFrameDwmSynchronized)) {
                  FlushDwmOrYield();
              }
-@@ -14492,4 +14770,6 @@ void Wh_ModUninit() {
+@@ -14492,4 +14781,6 @@ void Wh_ModUninit() {
      }
      CloseSharedEffectShuffleState();
      CloseSharedState();
