@@ -52,7 +52,7 @@ foreach ($name in $Fork) {
     $modId = "local@$name"
     $arches = if ($header.Architecture.Count -gt 0) { $header.Architecture } else { @('x86', 'x86-64') }
     $dllName = '{0}_{1}_{2}.dll' -f $modId, $header.Version, (Get-Random -Minimum 100000 -Maximum 999999)
-    $forkKeyExists = Test-Path -LiteralPath "Registry::$modsReg\$modId"
+    $forkKeyExists = Test-ForkInstalled -ModsKey "Registry::$modsReg" -ModId $modId
     $plans += [pscustomobject]@{
         Name         = $name
         ModId        = $modId
@@ -102,7 +102,11 @@ if (-not $PrebuiltDir) {
     foreach ($p in $plans) {
         Write-Host "Building $($p.Name)..."
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'check-mod.ps1') -Path $p.Source -OutputDir (Join-Path $PrebuiltDir $p.Name)
-        if ($LASTEXITCODE -ne 0) { Write-Host "Build of $($p.Name) failed; nothing was changed."; exit 1 }
+        if ($LASTEXITCODE -ne 0) {
+            Remove-Item -Recurse -Force -LiteralPath $PrebuiltDir -ErrorAction SilentlyContinue
+            Write-Host "Build of $($p.Name) failed; nothing was changed."
+            exit 1
+        }
     }
 }
 
@@ -116,7 +120,11 @@ if (-not (Test-IsAdministrator)) {
         $proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru `
             -ArgumentList (($childArgs | ForEach-Object { ConvertTo-CommandLineArg $_ }) -join ' ')
     }
-    catch { Write-Host 'Administrator rights were refused; nothing was changed.'; exit 5 }
+    catch {
+        Remove-Item -Recurse -Force -LiteralPath $PrebuiltDir -ErrorAction SilentlyContinue
+        Write-Host 'Administrator rights were refused; nothing was changed.'
+        exit 5
+    }
     if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log | Write-Host }
     Remove-Item -Recurse -Force -LiteralPath $PrebuiltDir -ErrorAction SilentlyContinue
     exit $proc.ExitCode
@@ -139,6 +147,15 @@ foreach ($p in $plans) {
     $originalWasDisabled = $null
     if (Test-Path -LiteralPath $originalKey) {
         $originalWasDisabled = [int](Get-ItemProperty -LiteralPath $originalKey -Name Disabled -ErrorAction SilentlyContinue).Disabled
+    }
+    # On an update, remember the working fork so a failure can put it back.
+    $forkKey = "Registry::$modsReg\$($p.ModId)"
+    $previousLibrary = $null
+    $previousDisabled = $null
+    if (Test-ForkInstalled -ModsKey "Registry::$modsReg" -ModId $p.ModId) {
+        $previousFork = Get-ItemProperty -LiteralPath $forkKey
+        $previousLibrary = $previousFork.LibraryFileName
+        $previousDisabled = [int]$previousFork.Disabled
     }
     try {
         if ($null -ne $originalWasDisabled) { Set-ModValue $p.Original 'Disabled' 1 'DWord' }
@@ -176,8 +193,18 @@ foreach ($p in $plans) {
     }
     catch {
         Write-Host "FAILED on $($p.Name): $($_.Exception.Message)"
-        try { Set-ModValue $p.ModId 'Disabled' 1 'DWord' } catch { }
-        if ($null -ne $originalWasDisabled) {
+        if ($previousLibrary) {
+            # Failed update: the previous fork build keeps working.
+            try {
+                Set-ModValue $p.ModId 'LibraryFileName' $previousLibrary 'String'
+                Set-ModValue $p.ModId 'Disabled' $previousDisabled 'DWord'
+                Write-Host "Previous build of $($p.ModId) restored ($previousLibrary)."
+            } catch { }
+        }
+        else {
+            try { Set-ModValue $p.ModId 'Disabled' 1 'DWord' } catch { }
+        }
+        if ($null -ne $originalWasDisabled -and -not $previousLibrary) {
             try { Set-ModValue $p.Original 'Disabled' $originalWasDisabled 'DWord'; Write-Host "Original $($p.Original) restored." } catch { }
         }
         $exitCode = 7

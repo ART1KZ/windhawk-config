@@ -197,3 +197,16 @@ function Get-ModHeader {
         Architecture = & $list 'architecture'
     }
 }
+
+function Test-ForkInstalled {
+    # A fork counts as installed only when it has a DLL and its own Settings key. A key left behind by
+    # a failed first install has neither, so the next run copies the original's settings again.
+    param(
+        [string]$ModsKey = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Windhawk\Engine\Mods',
+        [Parameter(Mandatory)][string]$ModId
+    )
+    $key = "$ModsKey\$ModId"
+    if (-not (Test-Path -LiteralPath $key)) { return $false }
+    $library = (Get-ItemProperty -LiteralPath $key -Name LibraryFileName -ErrorAction SilentlyContinue).LibraryFileName
+    return [bool]$library -and (Test-Path -LiteralPath "$key\Settings")
+}

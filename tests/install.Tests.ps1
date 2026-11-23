@@ -27,3 +27,18 @@ Assert-True ($LASTEXITCODE -eq 2) "unknown fork exits 2, got $LASTEXITCODE"
 $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Fork 'taskbar-dock-animation-precise,windows-animations-drr' -DryRun 2>&1 | Out-String
 Assert-True ($LASTEXITCODE -eq 0) "comma-separated -Fork via -File exits 0, got $LASTEXITCODE`: $out"
 Assert-True ($out -match '== local@taskbar-dock-animation-precise' -and $out -match '== local@windows-animations-drr') 'both forks from a comma-separated -Fork are planned'
+
+# 5. A half-installed fork (key without LibraryFileName or without Settings) is not "installed",
+#    so a re-run copies the original's settings instead of enabling the fork with empty settings.
+. "$RepoRoot\scripts\Windhawk.Common.ps1"
+$root = 'Registry::HKEY_CURRENT_USER\Software\windhawk-config-test-' + [guid]::NewGuid().ToString('N')
+try {
+    New-Item -Path "$root\local@a" -Force | Out-Null
+    Assert-True (-not (Test-ForkInstalled -ModsKey $root -ModId 'local@a')) 'key only: not installed'
+    New-ItemProperty -LiteralPath "$root\local@a" -Name LibraryFileName -Value 'x.dll' -PropertyType String | Out-Null
+    Assert-True (-not (Test-ForkInstalled -ModsKey $root -ModId 'local@a')) 'LibraryFileName without Settings: not installed'
+    New-Item -Path "$root\local@a\Settings" -Force | Out-Null
+    Assert-True (Test-ForkInstalled -ModsKey $root -ModId 'local@a') 'LibraryFileName + Settings: installed'
+    Assert-True (-not (Test-ForkInstalled -ModsKey $root -ModId 'local@missing')) 'missing key: not installed'
+}
+finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
