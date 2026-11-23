@@ -1075,9 +1075,10 @@ void OnCompositionTargetRendering(winrt::Windows::Foundation::IInspectable const
     try {
         auto now = std::chrono::steady_clock::now();
 
-        double deltaTime = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               now - g_lastRenderTime)
-                               .count();
+        // Fractional milliseconds: at 120 Hz a frame is 8.33 ms, and whole-ms
+        // truncation alternated 8/9 ms steps, making the lerp slightly uneven.
+        double deltaTime =
+            std::chrono::duration<double, std::milli>(now - g_lastRenderTime).count();
         g_lastRenderTime = now;
 
         double dtSec = std::max(0.0, deltaTime) / 1000.0;
