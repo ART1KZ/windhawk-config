@@ -1,0 +1,22 @@
+diff --git a/upstream.wh.cpp b/taskbar-dock-animation-precise.wh.cpp
+index 18371d5..2081980 100644
+--- a/upstream.wh.cpp
++++ b/taskbar-dock-animation-precise.wh.cpp
+@@ -1,6 +1,6 @@
+ // ==WindhawkMod==
+-// @id              taskbar-dock-animation
+-// @name              Taskbar Dock Animation
++// @id              taskbar-dock-animation-precise
++// @name              Taskbar Dock Animation (fork)
+ // @name:zh-CN        任务栏 Dock 动画
+ // @name:ja-JP        タスクバー Dock アニメーション
+ // @name:ko-KR        작업 표시줄 Dock 애니메이션
+@@ -13,7 +13,7 @@
+ // @description:ko-KR macOS처럼 마우스를 올리면 작업 표시줄 아이콘이 애니메이션됩니다
+ // @description:pt-BR Anima os ícones da barra de tarefas ao passar o mouse, como no macOS
+ // @description:it-IT Anima le icone della barra delle applicazioni al passaggio del mouse, come su macOS
+-// @version           1.9.2
++// @version           1.9.2-fork.1
+ // @author            Ph0en1x-dev
+ // @github            https://github.com/Ph0en1x-dev
+ // @include           explorer.exe

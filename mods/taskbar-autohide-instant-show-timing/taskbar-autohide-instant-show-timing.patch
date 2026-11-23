@@ -1,0 +1,138 @@
+diff --git a/upstream.wh.cpp b/taskbar-autohide-instant-show-timing.wh.cpp
+index edde88a..2778ad5 100644
+--- a/upstream.wh.cpp
++++ b/taskbar-autohide-instant-show-timing.wh.cpp
+@@ -1,8 +1,8 @@
+ // ==WindhawkMod==
+-// @id              taskbar-autohide-instant-show
+-// @name            Taskbar Auto-Hide Instant Show
++// @id              taskbar-autohide-instant-show-timing
++// @name            Taskbar Auto-Hide Instant Show (fork)
+ // @description     Removes the delay before the taskbar appears with custom animation types (none, slide, elastic, bounce, fade, slide+fade, overshoot)
+-// @version         2.2
++// @version         2.2-fork.1
+ // @author          Bo0ii
+ // @github          https://github.com/Bo0ii
+ // @homepage        https://github.com/Bo0ii/windhawk-mods
+@@ -124,6 +124,7 @@ For all other modes, use *Show/Hide duration (ms)* to control timing.
+ #include <math.h>
+ #include <psapi.h>
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <vector>
+ 
+@@ -280,6 +281,31 @@ static int Lerp(int a, int b, double t) {
+     return a + (int)((b - a) * t);
+ }
+ 
++class ScopedTaskbarRefreshBoost {
++public:
++    explicit ScopedTaskbarRefreshBoost(bool enabled) {
++        if (!enabled) return;
++        const HMODULE composition = GetModuleHandleW(L"dcomp.dll");
++        if (!composition) return;
++        const auto boost = reinterpret_cast<BoostFunction>(
++            GetProcAddress(composition, "DCompositionBoostCompositorClock"));
++        if (boost && SUCCEEDED(boost(TRUE))) {
++            release_ = boost;
++        }
++    }
++
++    ~ScopedTaskbarRefreshBoost() {
++        if (release_) release_(FALSE);
++    }
++
++    ScopedTaskbarRefreshBoost(const ScopedTaskbarRefreshBoost&) = delete;
++    ScopedTaskbarRefreshBoost& operator=(const ScopedTaskbarRefreshBoost&) = delete;
++
++private:
++    using BoostFunction = HRESULT(WINAPI*)(BOOL);
++    BoostFunction release_ = nullptr;
++};
++
+ void DoCustomAnimation(HWND hWnd,
+                        const RECT* startRect,
+                        const RECT* endRect,
+@@ -296,13 +322,13 @@ void DoCustomAnimation(HWND hWnd,
+         return;
+     }
+ 
+-    double frameDuration = 1000.0 / g_settings.frameRate;
+-    int totalFrames = (int)(duration / frameDuration);
+-    if (totalFrames < 1) totalFrames = 1;
++    const int frameRate = (std::max)(1, g_settings.frameRate);
++    const double frameSeconds = 1.0 / frameRate;
+ 
+     bool usePosition = (animType == 1 || animType == 2 || animType == 4 ||
+                         animType == 5);
+     bool useFade = (animType == 3 || animType == 4);
++    ScopedTaskbarRefreshBoost refreshBoost(useFade && frameRate >= 100);
+ 
+     LONG_PTR originalExStyle = 0;
+     if (useFade) {
+@@ -322,14 +348,18 @@ void DoCustomAnimation(HWND hWnd,
+                      SWP_NOZORDER | SWP_NOACTIVATE);
+     }
+ 
+-    double startTime = TimerGetSeconds();
++    const double startTime = TimerGetSeconds();
++    const double durationSeconds = duration / 1000.0;
++    const double endTime = startTime + durationSeconds;
++    double nextFrameTime = startTime;
+ 
+-    for (int i = 1; i <= totalFrames; i++) {
++    for (;;) {
+         if (g_animationGeneration.load() != myAnimGen) {
+             break;
+         }
+ 
+-        double t = (double)i / totalFrames;
++        // DwmFlush can span different numbers of milliseconds under DRR.
++        const double t = (std::min)(1.0, (TimerGetSeconds() - startTime) / durationSeconds);
+ 
+         double posT = t;
+         double alphaT = t;
+@@ -397,14 +427,13 @@ void DoCustomAnimation(HWND hWnd,
+             DwmFlush();
+         }
+ 
+-        if (!useFade) {
+-            double targetTime =
+-                startTime + (double)i * frameDuration / 1000.0;
+-            double currentTime = TimerGetSeconds();
+-            double sleepMs = (targetTime - currentTime) * 1000.0;
+-            if (sleepMs > 1.0) {
+-                Sleep_Original((DWORD)(sleepMs + 0.5));
+-            }
++        if (t >= 1.0) break;
++
++        const double now = TimerGetSeconds();
++        nextFrameTime = (std::max)(now, nextFrameTime + frameSeconds);
++        const double sleepMs = ((std::min)(endTime, nextFrameTime) - now) * 1000.0;
++        if (sleepMs > 0.5) {
++            Sleep_Original(static_cast<DWORD>(ceil(sleepMs)));
+         }
+     }
+ 
+@@ -613,9 +642,18 @@ DWORD WINAPI EdgeCheckThreadProc(LPVOID) {
+                 if (lastRetryTime == 0 ||
+                     now - lastRetryTime >= retryInterval) {
+                     HWND hTaskbar = FindTaskbarForMonitor(hMon);
+-                    if (hTaskbar &&
+-                        IsTaskbarEffectivelyHidden(hTaskbar, hMon)) {
++                    if (hTaskbar && IsTaskbarEffectivelyHidden(hTaskbar, hMon)) {
+                         PostMessage(hTaskbar, WM_TIMER, 3, 0);
++                    } else if (hTaskbar &&
++                               !(GetWindowLongPtr(hTaskbar, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
++                        // Explorer can unhide the taskbar behind a maximized app.
++                        // Promote it only when the pointer is at its visible edge.
++                        RECT taskbarRect{};
++                        if (GetWindowRect(hTaskbar, &taskbarRect) && PtInRect(&taskbarRect, pt)) {
++                            SetWindowPos(hTaskbar, HWND_TOPMOST, 0, 0, 0, 0,
++                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
++                                             SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
++                        }
+                     }
+                     lastRetryTime = now ? now : 1;
+                 }

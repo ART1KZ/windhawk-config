@@ -1,3 +1,4 @@
 *.reg binary
 *.dll binary
 *.whl binary
+mods/** -text

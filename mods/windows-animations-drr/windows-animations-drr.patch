@@ -1,0 +1,208 @@
+diff --git a/upstream.wh.cpp b/windows-animations-drr.wh.cpp
+index e1b2b72..13811be 100644
+--- a/upstream.wh.cpp
++++ b/windows-animations-drr.wh.cpp
+@@ -1,8 +1,8 @@
+ // ==WindhawkMod==
+-// @id              windows-animations
+-// @name            Windows Animations
++// @id              windows-animations-drr
++// @name            Windows Animations (fork)
+ // @description     Smooth minimize, restore, close, switch animations for windows.
+-// @version         1.3.7
++// @version         1.3.7-fork.1
+ // @author          ReDrag
+ // @github          https://github.com/redrag2105
+ // @donateUrl       https://ko-fi.com/redrag2105
+@@ -1204,6 +1204,118 @@ static LONG NonZeroTick() {
+ static void FlushDwmOrYield() {
+     if (FAILED(DwmFlush())) Sleep(1);
+ }
++static DWORD GetDynamicRefreshCeiling(HWND window) {
++    const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
++    MONITORINFOEXW monitorInfo{};
++    monitorInfo.cbSize = sizeof(monitorInfo);
++    if (!monitor ||
++        !GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO*>(&monitorInfo))) {
++        return 0;
++    }
++
++    constexpr UINT32 flags = QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE |
++                             QDC_VIRTUAL_REFRESH_RATE_AWARE;
++    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
++    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
++    UINT32 pathCount = 0;
++    UINT32 modeCount = 0;
++    LONG status = ERROR_INSUFFICIENT_BUFFER;
++    for (int attempt = 0; attempt < 2 && status == ERROR_INSUFFICIENT_BUFFER;
++         ++attempt) {
++        if (GetDisplayConfigBufferSizes(flags, &pathCount, &modeCount) != ERROR_SUCCESS ||
++            !pathCount || !modeCount) {
++            return 0;
++        }
++        paths.resize(pathCount);
++        modes.resize(modeCount);
++        status = QueryDisplayConfig(flags, &pathCount, paths.data(), &modeCount,
++                                    modes.data(), nullptr);
++    }
++    if (status != ERROR_SUCCESS) {
++        return 0;
++    }
++
++    for (UINT32 i = 0; i < pathCount; ++i) {
++        const auto& path = paths[i];
++        if (!(path.flags & DISPLAYCONFIG_PATH_BOOST_REFRESH_RATE)) {
++            continue;
++        }
++
++        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
++        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
++        source.header.size = sizeof(source);
++        source.header.adapterId = path.sourceInfo.adapterId;
++        source.header.id = path.sourceInfo.id;
++        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS ||
++            lstrcmpiW(source.viewGdiDeviceName, monitorInfo.szDevice) != 0) {
++            continue;
++        }
++
++        const UINT32 index = path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE
++                                ? path.targetInfo.targetModeInfoIdx
++                                : path.targetInfo.modeInfoIdx;
++        if (index >= modeCount || modes[index].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
++            continue;
++        }
++        const auto rate = modes[index].targetMode.targetVideoSignalInfo.vSyncFreq;
++        if (rate.Denominator) {
++            const auto hz = (static_cast<UINT64>(rate.Numerator) + rate.Denominator / 2) /
++                            rate.Denominator;
++            if (hz >= 24 && hz <= 1000) {
++                return static_cast<DWORD>(hz);
++            }
++        }
++    }
++    return 0;
++}
++
++// Windows counts each boost request. Pair every successful request with a
++// release so simultaneous animations can end independently.
++class ScopedAnimationCompositorClock {
++public:
++    explicit ScopedAnimationCompositorClock(HWND window) {
++        const HMODULE module = GetModuleHandleW(L"dcomp.dll");
++        if (!module) return;
++
++        boost_ = reinterpret_cast<BoostFunction>(
++            GetProcAddress(module, "DCompositionBoostCompositorClock"));
++        wait_ = reinterpret_cast<WaitFunction>(
++            GetProcAddress(module, "DCompositionWaitForCompositorClock"));
++        if (!boost_ || !wait_) return;
++
++        const DWORD target = GetDynamicRefreshCeiling(window);
++        if (!target) return;
++
++        clockEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++        if (clockEvent_ && SUCCEEDED(boost_(TRUE))) {
++            refreshHz_ = target;
++        }
++    }
++
++    ~ScopedAnimationCompositorClock() {
++        if (refreshHz_) boost_(FALSE);
++        if (clockEvent_) CloseHandle(clockEvent_);
++    }
++
++    ScopedAnimationCompositorClock(const ScopedAnimationCompositorClock&) = delete;
++    ScopedAnimationCompositorClock& operator=(const ScopedAnimationCompositorClock&) = delete;
++
++    DWORD RefreshHz() const { return refreshHz_; }
++
++    bool WaitForNextFrame() const {
++        return wait_(1, &clockEvent_, 34) == WAIT_OBJECT_0 + 1;
++    }
++
++private:
++    using BoostFunction = HRESULT(WINAPI*)(BOOL);
++    using WaitFunction = DWORD(WINAPI*)(UINT, const HANDLE*, DWORD);
++
++    BoostFunction boost_ = nullptr;
++    WaitFunction wait_ = nullptr;
++    HANDLE clockEvent_ = nullptr;
++    DWORD refreshHz_ = 0;
++};
++
+ static void PulseSharedHeartbeatLocked() {
+     if (!g_pSharedState || !g_sharedStateWritable) return;
+     InterlockedExchange(&g_pSharedState->heartbeatTick, NonZeroTick());
+@@ -4958,6 +5070,7 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
+                hWnd, static_cast<unsigned long>(GetTickCount() - preparedTick),
+                needsFullExplorerRepair);
+     }
++    ScopedAnimationCompositorClock compositorClock(hWnd);
+     LARGE_INTEGER qpcFreq, qpcStart, qpcNow;
+     QueryPerformanceFrequency(&qpcFreq);
+     QueryPerformanceCounter(&qpcStart);
+@@ -4995,7 +5108,9 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
+         props.rcDestination.bottom = thumbY + thumbH;
+         DwmUpdateThumbnailProperties(hThumb, &props);
+         if (lastFrame || g_unloading.load(std::memory_order_relaxed)) break;
+-        FlushDwmOrYield();
++        if (!compositorClock.RefreshHz() || !compositorClock.WaitForNextFrame()) {
++            FlushDwmOrYield();
++        }
+     }
+     if (IsWindow(hWnd)) {
+         RestoreSwitchTargetAfterUncloak(hWnd,
+@@ -10082,6 +10197,12 @@ public:
+         return true;
+     }
+     void RunLoop() {
++        ScopedAnimationCompositorClock compositorClock(data->hRealWnd);
++        const DWORD boostedRefreshHz = compositorClock.RefreshHz();
++        if (boostedRefreshHz) {
++            displayRefreshHz = boostedRefreshHz;
++        }
++        bool hasPresentedFrame = false;
+         LARGE_INTEGER qpcFreq, qpcStart, qpcNow;
+         QueryPerformanceFrequency(&qpcFreq);
+         QueryPerformanceCounter(&qpcStart);
+@@ -10155,8 +10276,12 @@ public:
+                 DispatchMessageW(&msg);
+             }
+             if (!data->isClosing) TryReverseToWantedDirection(qpcFreq, qpcStart);
++            // Composition swap chains keep their own frame-latency wait.
++            // Layered CPU frames can use the real clock instead of legacy vblank.
++            const bool waitForClock =
++                boostedRefreshHz && !usingGpuBackend && hasPresentedFrame;
+             const bool waitForFramePacing =
+-                reserveGpuFrameSlot || refreshDeadlinePacing;
++                reserveGpuFrameSlot || refreshDeadlinePacing || waitForClock;
+             const LONGLONG pacingWaitStart =
+                 telemetryEnabled && waitForFramePacing ? []() {
+                     LARGE_INTEGER counter{};
+@@ -10167,7 +10292,8 @@ public:
+                 RecordTelemetryFrameSample(pacingWaitStart, false);
+                 break;
+             }
+-            if (refreshDeadlinePacing) {
++            const bool observedClockTick = waitForClock && compositorClock.WaitForNextFrame();
++            if (refreshDeadlinePacing && !observedClockTick) {
+                 WaitForRefreshDeadline();
+             }
+             // A minimize/restore request can reverse while the worker is
+@@ -10252,6 +10378,7 @@ public:
+                 // refresh timer only limits how often frames are submitted.
+                 FlushDwmOrYield();
+             }
++            hasPresentedFrame = true;
+             RecordTelemetryFrameSample(renderStartTick, true);
+             if (refreshDeadlinePacing) {
+                 LARGE_INTEGER afterPresent{};
+@@ -10271,7 +10398,7 @@ public:
+                 if (!data->isClosing && TryReverseToWantedDirection(qpcFreq, qpcStart)) continue;
+                 break;
+             }
+-            if (!usingGpuBackend &&
++            if (!usingGpuBackend && !boostedRefreshHz &&
+                 (!presentingFirstFrame || !firstFrameDwmSynchronized)) {
+                 FlushDwmOrYield();
+             }
