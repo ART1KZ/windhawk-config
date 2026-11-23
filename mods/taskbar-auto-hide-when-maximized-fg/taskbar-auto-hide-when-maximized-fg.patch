@@ -1,5 +1,5 @@
 diff --git a/upstream.wh.cpp b/taskbar-auto-hide-when-maximized-fg.wh.cpp
-index 72eded8..c98f7d0 100644
+index 72eded8..223f059 100644
 --- a/upstream.wh.cpp
 +++ b/taskbar-auto-hide-when-maximized-fg.wh.cpp
 @@ -1,8 +1,8 @@
@@ -14,39 +14,25 @@ index 72eded8..c98f7d0 100644
  // @author          m417z
  // @github          https://github.com/m417z
  // @twitter         https://twitter.com/m417z
-@@ -564,6 +564,48 @@ bool CanHideTaskbarForWindow(HWND hWnd,
+@@ -564,6 +564,37 @@ bool CanHideTaskbarForWindow(HWND hWnd,
      return false;
  }
  
 +// Fork: in foreground-only mode, shell UI that is not a window the user works
-+// in must not flip the taskbar state. Upstream treats it like any other
-+// foreground window that "can't hide the taskbar", so the taskbar slides in
-+// for the Alt+Tab switcher and out again after the switch, and clicking the
++// in must not decide the taskbar state by itself. Upstream treats it like any
++// other foreground window that "can't hide the taskbar", so the taskbar slides
++// in for the Alt+Tab switcher and out again after the switch, and clicking the
 +// taskbar itself (or Win+T) can hide it. While such a window is in front, the
-+// previous decision is kept until a real app window becomes foreground.
-+bool ShouldHoldTaskbarStateForForeground() {
-+    if (!g_settings.foregroundWindowOnly) {
-+        return false;
-+    }
-+
-+    HWND hForegroundWnd = GetForegroundWindow();
-+    if (!hForegroundWnd) {
-+        return false;
-+    }
-+
-+    // Alt+Tab switcher (tracked) and its XAML host, also before tracking.
-+    if (hForegroundWnd == g_altTabViewHwnd ||
-+        GetMultitaskingViewType(hForegroundWnd) == MultitaskingViewType::AltTab) {
-+        return true;
-+    }
-+
-+    // The taskbar itself: a click on it, Win+T, keyboard focus.
-+    if (IsTaskbarWindow(hForegroundWnd)) {
++// last work window decides (see ShouldKeepTaskbarShown).
++bool IsShellTransientWindow(HWND hWnd) {
++    // Alt+Tab switcher (tracked) and the taskbar itself (a click on it,
++    // Win+T, keyboard focus).
++    if (hWnd == g_altTabViewHwnd || IsTaskbarWindow(hWnd)) {
 +        return true;
 +    }
 +
 +    WCHAR className[64];
-+    if (!GetClassName(hForegroundWnd, className, ARRAYSIZE(className))) {
++    if (!GetClassName(hWnd, className, ARRAYSIZE(className))) {
 +        return false;
 +    }
 +
@@ -60,28 +46,31 @@ index 72eded8..c98f7d0 100644
 +           _wcsicmp(className, L"Windows.UI.Core.CoreWindow") == 0;
 +}
 +
++// The last visible foreground window that was not shell UI.
++std::atomic<HWND> g_lastWorkForegroundWnd;
++
  bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
      if (g_settings.primaryMonitorOnly &&
          monitor != MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY)) {
-@@ -876,6 +918,10 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
+@@ -589,6 +620,21 @@ bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
  
-         bool keptShown = g_taskbarsKeptShown.contains(pTrayUI_IInspectable);
- 
-+        if (ShouldHoldTaskbarStateForForeground()) {
-+            keepShown = keptShown;
+     if (g_settings.foregroundWindowOnly) {
+         HWND hForegroundWnd = GetForegroundWindow();
++        if (hForegroundWnd && IsShellTransientWindow(hForegroundWnd)) {
++            // Fork: shell UI in front (Alt+Tab, the taskbar, Start, Search):
++            // decide by the work window the user was in, if it is still on
++            // screen. Minimized or gone (e.g. minimized via its taskbar
++            // button) means no window, so the taskbar is shown.
++            HWND hLastWnd = g_lastWorkForegroundWnd;
++            hForegroundWnd = (hLastWnd && IsWindow(hLastWnd) &&
++                              IsWindowVisible(hLastWnd) && !IsIconic(hLastWnd))
++                                 ? hLastWnd
++                                 : nullptr;
++        } else if (hForegroundWnd && IsWindowVisible(hForegroundWnd)) {
++            // Invisible helper windows (e.g. a tray app's menu owner) are not
++            // remembered, so the window behind them keeps deciding.
++            g_lastWorkForegroundWnd = hForegroundWnd;
 +        }
-+
-         if (keepShown != keptShown) {
-             Wh_Log(L"> keepShown=%d", keepShown);
- 
-@@ -933,6 +979,10 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
- 
-         bool keptShown = g_taskbarsKeptShown.contains(pThis);
- 
-+        if (ShouldHoldTaskbarStateForForeground()) {
-+            keepShown = keptShown;
-+        }
-+
-         if (keepShown != keptShown) {
-             Wh_Log(L"> keepShown=%d", keepShown);
- 
+         return !hForegroundWnd ||
+                !CanHideTaskbarForWindow(hForegroundWnd, monitor, &monitorInfo,
+                                         &taskbarRect);
