@@ -1,5 +1,5 @@
 diff --git a/upstream.wh.cpp b/taskbar-autohide-instant-show-timing.wh.cpp
-index edde88a..2778ad5 100644
+index e0aac71..a3cec70 100644
 --- a/upstream.wh.cpp
 +++ b/taskbar-autohide-instant-show-timing.wh.cpp
 @@ -1,8 +1,8 @@

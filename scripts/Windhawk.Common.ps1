@@ -154,7 +154,7 @@ function ConvertTo-CommandLineArg {
     # Quotes one argument for a Windows command line (CommandLineToArgvW rules), incl. trailing backslashes.
     param([string]$Value)
     if ($Value -and $Value -notmatch '[\s"]') { return $Value }
-    return '"' + ($Value -replace '(\*)"', '$1$1\"' -replace '(\+)$', '$1$1') + '"'
+    return '"' + ($Value -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
 }
 
 function Resolve-FullPath {

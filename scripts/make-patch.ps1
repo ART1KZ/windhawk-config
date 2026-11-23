@@ -19,8 +19,8 @@ $patch = Join-Path $dir "$Fork.patch"
 
 Push-Location $dir
 try {
-    # --output avoids PowerShell 5.1 redirection, which would re-encode the patch as UTF-16.
-    & git diff --no-index --no-color --output="$Fork.patch" -- upstream.wh.cpp "$Fork.wh.cpp"
+    # --output avoids PowerShell 5.1 redirection (UTF-16); autocrlf=false keeps CRLF sources byte-exact.
+    & git -c core.autocrlf=false diff --no-index --no-color --output="$Fork.patch" -- upstream.wh.cpp "$Fork.wh.cpp"
     if ($LASTEXITCODE -gt 1) { throw "git diff failed with exit code $LASTEXITCODE" }
 }
 finally { Pop-Location }
