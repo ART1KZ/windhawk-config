@@ -60,6 +60,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-fork.ps1 -Fo
 - **Плавная прокрутка в Проводнике:** оставьте её только в одном моде — либо `gpu-accelerated-explorer-view` (`smoothScrolling`), либо `smooth-scroll-win32`.
 - **Консольные программы исключены из Windhawk целиком.** Моды с `@include *` (windows-animations, slick, dark-menus, modernize-folder-picker-dialog, explorer-details-better-file-sizes) грузились в каждый `git`, `bash`, `python`, `conhost` вместе с d3d11, dcomp, dxgi, d2d1 и dwrite, хотя окон у этих программ нет. Агенты запускают их десятками в секунду (замер 24 ноября 2026 г.: 357 новых процессов за 32 с), и это отнимало процессор у анимаций. Список лежит в `HKLM\SOFTWARE\Windhawk\Engine\Settings`, значение `Exclude` (в интерфейсе: «Настройки → Дополнительно → Список исключений процессов»), попадает в бэкап и вступает в силу после перезапуска службы Windhawk: `C:\Program Files\Git\*`, `conhost.exe`, `python.exe`, `python3.exe`, `node.exe`, `rtk.exe`, `rg.exe`, `fnm.exe`, `wsl.exe`, `wslhost.exe`, `powershell.exe`, `pwsh.exe`, `cmd.exe`, `uv.exe`, `*\claude-code\*\claude.exe`. Результат: запуск `git --version` 103 → ~50 мс, `whoami` 53 → 13 мс. Цена: у старых консольных окон (`conhost`) нет анимаций и тёмных меню; Windows Terminal это не затрагивает. Те же программы добавлены в `[UnloadDll]` файла `C:\Program Files\MacType\MacType.ini` — он в бэкап не входит.
 - **windows-animations (форк), набор с 24 ноября 2026 г.:** `minimize_restore.effect_style=genie`, `minimize_restore.duration_ms=240`, `minimize_restore.launch_animation=0`, `close.close_animation=0`. Сворачивание и разворачивание втягиваются в панель задач за 240 мс; открытие и закрытие окон — системные, без эффектов мода. Прежний набор (`ink_splash` 320 мс, запуск включён, закрытие `perlin`) на тёмных окнах выглядел как чёрная клякса.
+- **После перезапуска службы Windhawk перезапускайте Chromium- и Electron-программы** (Edge, Discord, Claude, ChatGPT, VS Code и т. п.) из «Пуска» или с панели задач. Windhawk 1.7.3 загружает в них моды только при запуске, через родительский процесс с движком (Проводник). В уже запущенные программы этого типа движок не попадает: 32-битная служба может выделить в 64-битном процессе память только ниже 4 ГБ, а такие программы резервируют эту область целиком (`VirtualAllocEx` → `ERROR_NOT_ENOUGH_MEMORY`). Службу перезапускают изменение списка исключений, `restore.ps1` и обновление Windhawk. По той же причине программа, запущенная из терминала из списка исключений, остаётся без модов. Разбор — в `docs/research/chromium-injection.md`. Steam (`steamwebhelper`) и Happ без модов намеренно: Steam стоит во встроенном списке игр Windhawk, Happ — в нашем списке исключений.
 - **windows-11-file-explorer-styler выключен** (тема LiquidGlass с `acrylicblur`): окно Проводника при открытии на мгновение становилось чёрным. Остальные стайлеры включены.
 
 ## 4. Как проверять
@@ -67,6 +68,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-fork.ps1 -Fo
 1. Сначала с фиксированными 120 Гц, потом с динамической частотой.
 2. После каждого шага: свернуть и развернуть окно, закрыть окно, Win+Tab, бросить окно, навести курсор на панель задач, дождаться её появления и скрытия, полистать Проводник.
 3. Если стало хуже, выключите форк и включите оригинал.
+4. Если в какой-то программе нет анимаций, посмотрите, в каких окнах не загружен движок или мод и почему. Скрипт ничего не меняет и выходит с кодом 1, если какую-то программу нужно перезапустить:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-injection.ps1
+```
 
 ## 5. После любых изменений — бэкап
 

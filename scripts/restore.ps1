@@ -154,6 +154,7 @@ finally {
         catch { Write-Host "Could not start the Windhawk service: $($_.Exception.Message)" }
     }
     Write-Host $exitMessages[$exitCode]
+    Write-Host 'Windhawk was restarted: relaunch running Chromium/Electron apps (Edge, Discord, ...) from Start or the taskbar, or they stay without mods. Check: scripts\check-injection.ps1'
     if ($LogPath) { Stop-Transcript | Out-Null }
 }
 exit $exitCode

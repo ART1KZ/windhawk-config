@@ -199,6 +199,98 @@ function Get-ModHeader {
     }
 }
 
+# Built-in process lists of Windhawk 1.7.3 (copied from Engine\1.7.3\64\windhawk.dll). Each one is added to
+# the exclusion list while its "InjectInto..." engine setting is 0.
+$script:WindhawkCriticalProcesses = '%systemroot%\system32\autochk.exe|%systemroot%\syswow64\autochk.exe|%systemroot%\system32\chkdsk.exe|%systemroot%\syswow64\chkdsk.exe|%systemroot%\system32\consent.exe|%systemroot%\system32\csrss.exe|%systemroot%\system32\doskey.exe|%systemroot%\syswow64\doskey.exe|%systemroot%\system32\dwm.exe|%systemroot%\system32\fontdrvhost.exe|%systemroot%\system32\logonui.exe|%systemroot%\system32\lsaiso.exe|%systemroot%\system32\lsass.exe|%systemroot%\system32\searchindexer.exe|%systemroot%\syswow64\searchindexer.exe|%systemroot%\system32\searchprotocolhost.exe|%systemroot%\syswow64\searchprotocolhost.exe|%systemroot%\system32\services.exe|%systemroot%\system32\setupcl.exe|%systemroot%\system32\smss.exe|%systemroot%\system32\spoolsv.exe|%systemroot%\system32\taskhostw.exe|%systemroot%\system32\werfaultsecure.exe|%systemroot%\syswow64\werfaultsecure.exe|%systemroot%\system32\wermgr.exe|%systemroot%\syswow64\wermgr.exe|%systemroot%\system32\wininit.exe|%systemroot%\system32\winrshost.exe|%systemroot%\syswow64\winrshost.exe|%systemroot%\system32\wbem\wmiprvse.exe|%systemroot%\syswow64\wbem\wmiprvse.exe|%systemroot%\system32\wsmprovhost.exe|%systemroot%\syswow64\wsmprovhost.exe'
+$script:WindhawkIncompatiblePrograms = '%ProgramFiles%\Oracle\VirtualBox\*|%ProgramFiles(X86)%\Oracle\VirtualBox\*'
+$script:WindhawkGames = '?:\Program Files\2K Games\*|?:\Program Files (x86)\2K Games\*|?:\Program Files\Activision\*|?:\Program Files (x86)\Activision\*|?:\Program Files\Battle.net\*|?:\Program Files (x86)\Battle.net\*|?:\Program Files\Bethesda Softworks\*|?:\Program Files (x86)\Bethesda Softworks\*|?:\Program Files\Bethesda.net Launcher\*|?:\Program Files (x86)\Bethesda.net Launcher\*|?:\Program Files\Blizzard Entertainment\*|?:\Program Files (x86)\Blizzard Entertainment\*|?:\Program Files\EA Games\*|?:\Program Files (x86)\EA Games\*|?:\Program Files\EA\*|?:\Program Files (x86)\EA\*|?:\Program Files\EasyAntiCheat_EOS\*|?:\Program Files (x86)\EasyAntiCheat_EOS\*|?:\Program Files\Electronic Arts\*|?:\Program Files (x86)\Electronic Arts\*|?:\Program Files\Epic Games\*|?:\Program Files (x86)\Epic Games\*|?:\Program Files\GOG Galaxy\*|?:\Program Files (x86)\GOG Galaxy\*|?:\Program Files\Google\Play Games\*|?:\Program Files (x86)\Google\Play Games\*|?:\Program Files\Google\Play Games Services\*|?:\Program Files (x86)\Google\Play Games Services\*|?:\Program Files\Grinding Gear Games\*|?:\Program Files (x86)\Grinding Gear Games\*|?:\Program Files\Microsoft Games\*|?:\Program Files (x86)\Microsoft Games\*|?:\Program Files\Origin Games\*|?:\Program Files (x86)\Origin Games\*|?:\Program Files\Paradox Interactive\*|?:\Program Files (x86)\Paradox Interactive\*|?:\Program Files\Riot Games\*|?:\Program Files (x86)\Riot Games\*|?:\Program Files\Rockstar Games\*|?:\Program Files (x86)\Rockstar Games\*|?:\Program Files\Square Enix\*|?:\Program Files (x86)\Square Enix\*|?:\Program Files\Steam\*|?:\Program Files (x86)\Steam\*|?:\Program Files\Ubisoft\*|?:\Program Files (x86)\Ubisoft\*|?:\Program Files\Valve\*|?:\Program Files (x86)\Valve\*|?:\Program Files\Wargaming.net\*|?:\Program Files (x86)\Wargaming.net\*|?:\Epic Games\*|?:\Games\*|?:\Riot Games\*|?:\WindowsApps\Microsoft.MinecraftUWP_*\*|?:\WindowsApps\Microsoft.SunriseBaseGame_*\*|*\steamapps\common\*'
+
+function Test-WindhawkPathMatch {
+    # Windhawk's DoesPathMatchPattern: '|'-separated parts, %VAR% expanded, case-insensitive, '*' and '?'
+    # wildcards; a part without a backslash is matched against the file name only.
+    param([string]$Path, [string]$Pattern)
+    if (-not $Path -or -not $Pattern) { return $false }
+    $fileName = Split-Path -Path $Path -Leaf
+    foreach ($part in $Pattern -split '\|') {
+        if (-not $part) { continue }
+        $expanded = [Environment]::ExpandEnvironmentVariables($part)
+        $target = if ($expanded.Contains('\')) { $Path } else { $fileName }
+        $regex = '^' + ([regex]::Escape($expanded) -replace '\\\*', '.*' -replace '\\\?', '.') + '$'
+        if ($target -match $regex) { return $true }
+    }
+    return $false
+}
+
+function Get-WindhawkEngineSettings {
+    param([string]$RegistryKey = 'HKLM\SOFTWARE\Windhawk')
+    $p = Get-ItemProperty -LiteralPath "Registry::$RegistryKey\Engine\Settings" -ErrorAction SilentlyContinue
+    @{
+        Include                        = "$($p.Include)"
+        Exclude                        = "$($p.Exclude)"
+        InjectIntoCriticalProcesses    = [int]$p.InjectIntoCriticalProcesses
+        InjectIntoIncompatiblePrograms = [int]$p.InjectIntoIncompatiblePrograms
+        InjectIntoGames                = [int]$p.InjectIntoGames
+    }
+}
+
+function Get-WindhawkExclusionReason {
+    # Why Windhawk never injects into this executable, or $null when it should inject.
+    # Same order as the engine: the inclusion list wins over every exclusion.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][hashtable]$Settings)
+    if (Test-WindhawkPathMatch $Path $Settings.Include) { return $null }
+    if (Test-WindhawkPathMatch $Path $Settings.Exclude) { return 'Windhawk process exclusion list' }
+    if (-not $Settings.InjectIntoCriticalProcesses -and (Test-WindhawkPathMatch $Path $script:WindhawkCriticalProcesses)) { return 'Windhawk built-in list: critical system processes' }
+    if (-not $Settings.InjectIntoIncompatiblePrograms -and (Test-WindhawkPathMatch $Path $script:WindhawkIncompatiblePrograms)) { return 'Windhawk built-in list: incompatible programs' }
+    if (-not $Settings.InjectIntoGames -and (Test-WindhawkPathMatch $Path $script:WindhawkGames)) { return 'Windhawk built-in list: games' }
+    return $null
+}
+
+function Test-Low4GBAvailable {
+    # Windhawk 1.7.3 injects running processes from a 32-bit process. From WOW64, VirtualAllocEx in a
+    # 64-bit target only gets memory below 4 GB. Chromium and Electron processes reserve all of it, so
+    # the allocation fails with ERROR_NOT_ENOUGH_MEMORY. $true = a free 64 KB block exists below 4 GB.
+    param([Parameter(Mandatory)][int]$ProcessId)
+    if (-not ('WhLow4GB' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WhLow4GB {
+    [StructLayout(LayoutKind.Sequential)]
+    struct MBI { public ulong Base; public ulong AllocBase; public uint AllocProtect; public uint Pad1; public ulong Size; public uint State; public uint Protect; public uint Type; public uint Pad2; }
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern UIntPtr VirtualQueryEx(IntPtr h, UIntPtr address, out MBI info, UIntPtr length);
+    // 1 = free block found, 0 = none, -1 = cannot open the process
+    public static int Check(int pid) {
+        IntPtr h = OpenProcess(0x0400, false, pid);
+        if (h == IntPtr.Zero) return -1;
+        try {
+            const ulong Limit = 0x100000000UL, Granularity = 0x10000UL;
+            ulong address = Granularity;
+            MBI m;
+            while (address < Limit) {
+                if (VirtualQueryEx(h, (UIntPtr)address, out m, (UIntPtr)Marshal.SizeOf(typeof(MBI))) == UIntPtr.Zero) return 0;
+                ulong end = m.Base + m.Size;
+                if (m.State == 0x10000) {
+                    ulong aligned = (Math.Max(m.Base, address) + Granularity - 1) & ~(Granularity - 1);
+                    if (aligned + Granularity <= Math.Min(end, Limit)) return 1;
+                }
+                if (end <= address) return 0;
+                address = end;
+            }
+            return 0;
+        } finally { CloseHandle(h); }
+    }
+}
+'@
+    }
+    switch ([WhLow4GB]::Check($ProcessId)) {
+        1 { return $true }
+        0 { return $false }
+        default { return $null }
+    }
+}
+
 function Test-ForkInstalled {
     # A fork counts as installed only when it has a DLL and its own Settings key. A key left behind by
     # a failed first install has neither, so the next run copies the original's settings again.
