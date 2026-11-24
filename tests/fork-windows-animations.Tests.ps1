@@ -36,6 +36,12 @@ Assert-True ($blank -match 'uniform \* 1000 >= sampled \* 995') 'launch: only a 
 $capture = [regex]::Match($wa, '(?s)static bool CaptureLaunchSnapshot\(.*?\n\}').Value
 Assert-True ($capture -match 'IsBlankLaunchSnapshot\(bits, width, height\)') 'launch: a blank snapshot aborts the launch animation (native show instead)'
 
+# --- CPU genie (minimize): unmorphed rows are copied, morphed rows step in fixed point (measured 2026-11-24: 3.9 -> 1.6 ms per frame) ---
+$genie = [regex]::Match($wa, '(?s)void RenderMinimizeRestore\(float progress, float& fade\) \{.*?\n    \}').Value
+Assert-True ($genie -ne '') 'genie: RenderMinimizeRestore found'
+Assert-True ($genie -match 'if \(morph <= 0\.0f\)' -and $genie -match 'memcpy\(destinationRow \+ x0') 'genie: rows the morph has not reached are copied'
+Assert-True ($genie -match 'sourcePixels\[clamped >> 16\]') 'genie: morphed rows are sampled in 16.16 fixed point'
+
 # --- Alt+Tab responsiveness (user request: delay before the list and after releasing Alt) ---
 Assert-True ($wa -match 'constexpr float SwitchStartScale = 0\.97f;') 'alt-tab: switch starts at 97% scale'
 Assert-True ($wa -match 'constexpr float SwitchStartOpacity = 0\.45f;') 'alt-tab: switch starts 45% visible, not from fully transparent'

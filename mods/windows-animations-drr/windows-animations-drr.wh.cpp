@@ -2,7 +2,7 @@
 // @id              windows-animations-drr
 // @name            Windows Animations (fork)
 // @description     Smooth minimize, restore, close, switch animations for windows.
-// @version         1.3.7-fork.4
+// @version         1.3.7-fork.5
 // @author          ReDrag
 // @github          https://github.com/redrag2105
 // @donateUrl       https://ko-fi.com/redrag2105
@@ -8946,15 +8946,50 @@ private:
                     srcBits + static_cast<size_t>(sourceY) * srcStride;
                 uint32_t* destinationRow = reinterpret_cast<uint32_t*>(
                     pBits + static_cast<size_t>(canvasAxis) * canvasStride);
-                for (int x = crossStart; x < crossEnd; ++x) {
-                    const float u =
-                        (static_cast<float>(x) + 0.5f -
-                         crossCanvasStart) * inverseCrossSize;
-                    if (u < 0.0f || u >= 1.0f) continue;
-                    const int sourceX = Clamp(
-                        static_cast<int>(u * W), 0, W - 1);
-                    destinationRow[x] =
-                        reinterpret_cast<const uint32_t*>(sourceRow)[sourceX];
+                const uint32_t* sourcePixels =
+                    reinterpret_cast<const uint32_t*>(sourceRow);
+                if (morph <= 0.0f) {
+                    // Row not reached by the morph yet: the same pixels at
+                    // the same place. Early in a minimize that is most of a
+                    // large window, so copy it instead of sampling per pixel.
+                    const int rowStart =
+                        static_cast<int>(floorf(crossCanvasStart + 0.5f));
+                    const int x0 = std::max(rowStart, 0);
+                    const int x1 = std::min(rowStart + W, boundW);
+                    if (x0 < x1) {
+                        memcpy(destinationRow + x0,
+                               sourcePixels + (x0 - rowStart),
+                               static_cast<size_t>(x1 - x0) * sizeof(uint32_t));
+                    }
+                } else {
+                    // Same nearest-neighbour mapping as u = (x + 0.5 - start)
+                    // / crossSize, stepped in 16.16 fixed point: no float
+                    // conversion or range test per pixel.
+                    const int xFirst = std::max(
+                        crossStart,
+                        static_cast<int>(ceilf(crossCanvasStart - 0.5f)));
+                    const int xEnd = std::min(
+                        crossEnd,
+                        static_cast<int>(
+                            ceilf(crossCanvasStart + crossSize - 0.5f)));
+                    if (xFirst < xEnd) {
+                        const double sourcePerPixel =
+                            static_cast<double>(inverseCrossSize) * W;
+                        LONGLONG position = static_cast<LONGLONG>(
+                            (static_cast<double>(xFirst) + 0.5 -
+                             crossCanvasStart) * sourcePerPixel * 65536.0);
+                        const LONGLONG step =
+                            static_cast<LONGLONG>(sourcePerPixel * 65536.0);
+                        const LONGLONG lastPosition =
+                            (static_cast<LONGLONG>(W) << 16) - 1;
+                        for (int x = xFirst; x < xEnd; ++x, position += step) {
+                            const LONGLONG clamped =
+                                position < 0 ? 0
+                                : position > lastPosition ? lastPosition
+                                                          : position;
+                            destinationRow[x] = sourcePixels[clamped >> 16];
+                        }
+                    }
                 }
             } else {
                 const int sourceX = Clamp(

@@ -143,6 +143,7 @@ function Invoke-Cycle($h, [string]$label) {
     }
 }
 
+$benchStart = Get-Date
 # powershell -File passes "-Targets a,b" as one string.
 $Targets = @($Targets | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 [WhDebugLog]::Start(); Start-Sleep -Milliseconds 400
@@ -162,6 +163,11 @@ foreach ($name in $Targets) {
     Start-Sleep -Milliseconds 1800
 }
 [WhDebugLog]::Stop()
+# "explorer.exe <path>" leaves one "explorer.exe /factory ... -Embedding" process per launch
+# (about 220 MB each, every mod loaded). Stop the ones this run created.
+Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" |
+    Where-Object { $_.CommandLine -match '/factory' -and $_.CreationDate -ge $benchStart } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 if ([WhDebugLog]::Error) { Write-Host "Log capture failed: $([WhDebugLog]::Error)" }
 $lines = [WhDebugLog]::Lines.ToArray()
 if ($Raw) { Set-Content -LiteralPath $Raw -Value $lines -Encoding UTF8 }

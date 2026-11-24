@@ -1,5 +1,5 @@
 diff --git a/upstream.wh.cpp b/windows-animations-drr.wh.cpp
-index e1b2b72..53718f7 100644
+index e1b2b72..8f48510 100644
 --- a/upstream.wh.cpp
 +++ b/windows-animations-drr.wh.cpp
 @@ -1,8 +1,8 @@
@@ -10,7 +10,7 @@ index e1b2b72..53718f7 100644
 +// @name            Windows Animations (fork)
  // @description     Smooth minimize, restore, close, switch animations for windows.
 -// @version         1.3.7
-+// @version         1.3.7-fork.4
++// @version         1.3.7-fork.5
  // @author          ReDrag
  // @github          https://github.com/redrag2105
  // @donateUrl       https://ko-fi.com/redrag2105
@@ -562,7 +562,67 @@ index e1b2b72..53718f7 100644
              DrawBlock(b.srcX, b.srcY, dstBaseX + b.srcX, dstBaseY + b.srcY, reveal, b.bw, b.bh);
          }
      }
-@@ -9428,6 +9800,8 @@ public:
+@@ -8574,15 +8946,50 @@ private:
+                     srcBits + static_cast<size_t>(sourceY) * srcStride;
+                 uint32_t* destinationRow = reinterpret_cast<uint32_t*>(
+                     pBits + static_cast<size_t>(canvasAxis) * canvasStride);
+-                for (int x = crossStart; x < crossEnd; ++x) {
+-                    const float u =
+-                        (static_cast<float>(x) + 0.5f -
+-                         crossCanvasStart) * inverseCrossSize;
+-                    if (u < 0.0f || u >= 1.0f) continue;
+-                    const int sourceX = Clamp(
+-                        static_cast<int>(u * W), 0, W - 1);
+-                    destinationRow[x] =
+-                        reinterpret_cast<const uint32_t*>(sourceRow)[sourceX];
++                const uint32_t* sourcePixels =
++                    reinterpret_cast<const uint32_t*>(sourceRow);
++                if (morph <= 0.0f) {
++                    // Row not reached by the morph yet: the same pixels at
++                    // the same place. Early in a minimize that is most of a
++                    // large window, so copy it instead of sampling per pixel.
++                    const int rowStart =
++                        static_cast<int>(floorf(crossCanvasStart + 0.5f));
++                    const int x0 = std::max(rowStart, 0);
++                    const int x1 = std::min(rowStart + W, boundW);
++                    if (x0 < x1) {
++                        memcpy(destinationRow + x0,
++                               sourcePixels + (x0 - rowStart),
++                               static_cast<size_t>(x1 - x0) * sizeof(uint32_t));
++                    }
++                } else {
++                    // Same nearest-neighbour mapping as u = (x + 0.5 - start)
++                    // / crossSize, stepped in 16.16 fixed point: no float
++                    // conversion or range test per pixel.
++                    const int xFirst = std::max(
++                        crossStart,
++                        static_cast<int>(ceilf(crossCanvasStart - 0.5f)));
++                    const int xEnd = std::min(
++                        crossEnd,
++                        static_cast<int>(
++                            ceilf(crossCanvasStart + crossSize - 0.5f)));
++                    if (xFirst < xEnd) {
++                        const double sourcePerPixel =
++                            static_cast<double>(inverseCrossSize) * W;
++                        LONGLONG position = static_cast<LONGLONG>(
++                            (static_cast<double>(xFirst) + 0.5 -
++                             crossCanvasStart) * sourcePerPixel * 65536.0);
++                        const LONGLONG step =
++                            static_cast<LONGLONG>(sourcePerPixel * 65536.0);
++                        const LONGLONG lastPosition =
++                            (static_cast<LONGLONG>(W) << 16) - 1;
++                        for (int x = xFirst; x < xEnd; ++x, position += step) {
++                            const LONGLONG clamped =
++                                position < 0 ? 0
++                                : position > lastPosition ? lastPosition
++                                                          : position;
++                            destinationRow[x] = sourcePixels[clamped >> 16];
++                        }
++                    }
+                 }
+             } else {
+                 const int sourceX = Clamp(
+@@ -9428,6 +9835,8 @@ public:
              return PresentGpuQuad(CalculateSwellFrame(0.0f));
          }
          ClearCpuCanvas();
@@ -571,7 +631,7 @@ index e1b2b72..53718f7 100644
          const LONGLONG effectStartTick = ReadTelemetryCounter();
          if (!data->isRising) {
              const int dstX = origLeft - boundLeft;
-@@ -9475,6 +9849,7 @@ public:
+@@ -9475,6 +9884,7 @@ public:
              }
              return v;
          };
@@ -579,7 +639,7 @@ index e1b2b72..53718f7 100644
          const float aspect = (float)W / (float)std::max(1, H);
          const int fieldStep = std::max(8, std::min(W, H) / 48);
          const int drawStep = std::max(4, fieldStep / 2);
-@@ -10082,6 +10457,12 @@ public:
+@@ -10082,6 +10492,12 @@ public:
          return true;
      }
      void RunLoop() {
@@ -592,7 +652,7 @@ index e1b2b72..53718f7 100644
          LARGE_INTEGER qpcFreq, qpcStart, qpcNow;
          QueryPerformanceFrequency(&qpcFreq);
          QueryPerformanceCounter(&qpcStart);
-@@ -10155,8 +10536,15 @@ public:
+@@ -10155,8 +10571,15 @@ public:
                  DispatchMessageW(&msg);
              }
              if (!data->isClosing) TryReverseToWantedDirection(qpcFreq, qpcStart);
@@ -609,7 +669,7 @@ index e1b2b72..53718f7 100644
              const LONGLONG pacingWaitStart =
                  telemetryEnabled && waitForFramePacing ? []() {
                      LARGE_INTEGER counter{};
-@@ -10167,8 +10555,13 @@ public:
+@@ -10167,8 +10590,13 @@ public:
                  RecordTelemetryFrameSample(pacingWaitStart, false);
                  break;
              }
@@ -624,7 +684,7 @@ index e1b2b72..53718f7 100644
              }
              // A minimize/restore request can reverse while the worker is
              // sleeping for the next refresh. Apply it before calculating this
-@@ -10206,7 +10599,11 @@ public:
+@@ -10206,7 +10634,11 @@ public:
                      presented = PresentGpuQuad(frame);
                  }
              } else {
@@ -637,7 +697,7 @@ index e1b2b72..53718f7 100644
                  const LONGLONG effectStartTick = ReadTelemetryCounter();
                  float fade = 1.0f;
                  if (data->isClosing) {
-@@ -10252,11 +10649,19 @@ public:
+@@ -10252,11 +10684,19 @@ public:
                  // refresh timer only limits how often frames are submitted.
                  FlushDwmOrYield();
              }
@@ -658,7 +718,7 @@ index e1b2b72..53718f7 100644
                  if (nextFrameDeadline <= afterPresent.QuadPart) {
                      // Rendering already consumed this deadline. Discard all
                      // missed slots and rebase to completion time so a slow
-@@ -10271,7 +10676,7 @@ public:
+@@ -10271,7 +10711,7 @@ public:
                  if (!data->isClosing && TryReverseToWantedDirection(qpcFreq, qpcStart)) continue;
                  break;
              }
@@ -667,7 +727,7 @@ index e1b2b72..53718f7 100644
                  (!presentingFirstFrame || !firstFrameDwmSynchronized)) {
                  FlushDwmOrYield();
              }
-@@ -13124,6 +13529,47 @@ static bool PrepareLaunchAnim(HWND hWnd, int nCmdShow, LONG_PTR* origExOut,
+@@ -13124,6 +13564,47 @@ static bool PrepareLaunchAnim(HWND hWnd, int nCmdShow, LONG_PTR* origExOut,
      }
      return true;
  }
@@ -715,7 +775,7 @@ index e1b2b72..53718f7 100644
  static bool CaptureLaunchSnapshot(HWND hWnd, ULONG_PTR* snapshotTokenOut) {
      if (!hWnd || !snapshotTokenOut ||
          GetWindowThreadProcessId(hWnd, nullptr) != GetCurrentThreadId() ||
-@@ -13157,6 +13603,22 @@ static bool CaptureLaunchSnapshot(HWND hWnd, ULONG_PTR* snapshotTokenOut) {
+@@ -13157,6 +13638,22 @@ static bool CaptureLaunchSnapshot(HWND hWnd, ULONG_PTR* snapshotTokenOut) {
                      bits = nullptr;
                  } else {
                      GdiFlush();
@@ -738,7 +798,7 @@ index e1b2b72..53718f7 100644
                  }
              }
          }
-@@ -14492,4 +14954,7 @@ void Wh_ModUninit() {
+@@ -14492,4 +14989,7 @@ void Wh_ModUninit() {
      }
      CloseSharedEffectShuffleState();
      CloseSharedState();
