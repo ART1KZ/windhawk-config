@@ -29,6 +29,13 @@ Assert-True ($bootstrap -match 'inkBlockState\.clear\(\)') 'ink splash: the boot
 $precalc = [regex]::Match($wa, '(?s)bool PrecalcInkSplash\(\) \{.*?\n    \}').Value
 Assert-True ($precalc -match 'inkBlockState\.clear\(\)') 'ink splash: new blocks invalidate the block state'
 
+# --- Launch animation is skipped when the snapshot is one flat colour (File Explorer opened as a black splash) ---
+$blank = [regex]::Match($wa, '(?s)static bool IsBlankLaunchSnapshot\(.*?\n\}').Value
+Assert-True ($blank -ne '') 'launch: IsBlankLaunchSnapshot found'
+Assert-True ($blank -match 'uniform \* 1000 >= sampled \* 995') 'launch: only a snapshot that is flat everywhere, caption included, counts as blank'
+$capture = [regex]::Match($wa, '(?s)static bool CaptureLaunchSnapshot\(.*?\n\}').Value
+Assert-True ($capture -match 'IsBlankLaunchSnapshot\(bits, width, height\)') 'launch: a blank snapshot aborts the launch animation (native show instead)'
+
 # --- Alt+Tab responsiveness (user request: delay before the list and after releasing Alt) ---
 Assert-True ($wa -match 'constexpr float SwitchStartScale = 0\.97f;') 'alt-tab: switch starts at 97% scale'
 Assert-True ($wa -match 'constexpr float SwitchStartOpacity = 0\.45f;') 'alt-tab: switch starts 45% visible, not from fully transparent'

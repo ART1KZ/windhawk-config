@@ -1,5 +1,5 @@
 diff --git a/upstream.wh.cpp b/windows-animations-drr.wh.cpp
-index e1b2b72..fbfa0c3 100644
+index e1b2b72..53718f7 100644
 --- a/upstream.wh.cpp
 +++ b/windows-animations-drr.wh.cpp
 @@ -1,8 +1,8 @@
@@ -10,7 +10,7 @@ index e1b2b72..fbfa0c3 100644
 +// @name            Windows Animations (fork)
  // @description     Smooth minimize, restore, close, switch animations for windows.
 -// @version         1.3.7
-+// @version         1.3.7-fork.3
++// @version         1.3.7-fork.4
  // @author          ReDrag
  // @github          https://github.com/redrag2105
  // @donateUrl       https://ko-fi.com/redrag2105
@@ -667,7 +667,78 @@ index e1b2b72..fbfa0c3 100644
                  (!presentingFirstFrame || !firstFrameDwmSynchronized)) {
                  FlushDwmOrYield();
              }
-@@ -14492,4 +14897,7 @@ void Wh_ModUninit() {
+@@ -13124,6 +13529,47 @@ static bool PrepareLaunchAnim(HWND hWnd, int nCmdShow, LONG_PTR* origExOut,
+     }
+     return true;
+ }
++// True when a 32-bit launch snapshot holds no usable picture of the window:
++// the whole capture, title bar included, is one flat colour. That is a window
++// that hasn't painted yet (File Explorer's XAML frame is drawn by composition
++// after the first show, so PrintWindow sees only the #191919 class brush).
++// A painted window always differs somewhere: its caption, menu or content.
++static bool IsBlankLaunchSnapshot(const void* bits, int width, int height) {
++    if (!bits || width < 1 || height < 1) return true;
++    constexpr int kGrid = 64;
++    constexpr int kChannelTolerance = 3;
++    const auto* pixels = static_cast<const DWORD*>(bits);
++    const DWORD reference =
++        pixels[static_cast<size_t>(height / 2) * width + width / 2];
++    const auto closeTo = [](DWORD a, DWORD b, int shift) {
++        const int d = static_cast<int>((a >> shift) & 0xFF) -
++                      static_cast<int>((b >> shift) & 0xFF);
++        return d >= -kChannelTolerance && d <= kChannelTolerance;
++    };
++    int sampled = 0;
++    int uniform = 0;
++    for (int gy = 0; gy < kGrid; ++gy) {
++        const int y = static_cast<int>(
++            (static_cast<LONGLONG>(gy) * 2 + 1) * height / (kGrid * 2));
++        for (int gx = 0; gx < kGrid; ++gx) {
++            const int x = static_cast<int>(
++                (static_cast<LONGLONG>(gx) * 2 + 1) * width / (kGrid * 2));
++            const DWORD pixel = pixels[static_cast<size_t>(y) * width + x];
++            ++sampled;
++            if (closeTo(pixel, reference, 0) && closeTo(pixel, reference, 8) &&
++                closeTo(pixel, reference, 16)) {
++                ++uniform;
++            }
++        }
++    }
++    if (IsDiagnosticLoggingEnabled()) {
++        Wh_Log(L"Launch snapshot uniform=%d/%d source=%dx%d reference=0x%08X",
++               uniform, sampled, width, height,
++               static_cast<unsigned>(reference));
++    }
++    // 99.5%: a caption or menu strip alone is well above the remaining 0.5%.
++    return uniform * 1000 >= sampled * 995;
++}
+ static bool CaptureLaunchSnapshot(HWND hWnd, ULONG_PTR* snapshotTokenOut) {
+     if (!hWnd || !snapshotTokenOut ||
+         GetWindowThreadProcessId(hWnd, nullptr) != GetCurrentThreadId() ||
+@@ -13157,6 +13603,22 @@ static bool CaptureLaunchSnapshot(HWND hWnd, ULONG_PTR* snapshotTokenOut) {
+                     bits = nullptr;
+                 } else {
+                     GdiFlush();
++                    if (IsBlankLaunchSnapshot(bits, width, height)) {
++                        // PrintWindow can't see composition-only content (File
++                        // Explorer's XAML frame behind a translucent backdrop,
++                        // for example) and returns black. Animating that paints
++                        // a black splash over the window, so let it show
++                        // natively instead.
++                        if (IsDiagnosticLoggingEnabled()) {
++                            Wh_Log(L"Launch snapshot blank hwnd=%p source=%dx%d",
++                                   hWnd, width, height);
++                        }
++                        SelectObject(hMemoryDC, hOldBitmap);
++                        hOldBitmap = nullptr;
++                        DeleteObject(hBitmap);
++                        hBitmap = nullptr;
++                        bits = nullptr;
++                    }
+                 }
+             }
+         }
+@@ -14492,4 +14954,7 @@ void Wh_ModUninit() {
      }
      CloseSharedEffectShuffleState();
      CloseSharedState();

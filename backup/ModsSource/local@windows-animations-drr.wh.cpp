@@ -2,7 +2,7 @@
 // @id              windows-animations-drr
 // @name            Windows Animations (fork)
 // @description     Smooth minimize, restore, close, switch animations for windows.
-// @version         1.3.7-fork.2
+// @version         1.3.7-fork.4
 // @author          ReDrag
 // @github          https://github.com/redrag2105
 // @donateUrl       https://ko-fi.com/redrag2105
@@ -8036,6 +8036,11 @@ private:
     bool usingGpuBackend = false;
     GpuEffectPresenter gpuPresenter;
     std::vector<ShatterBlock> shatterBlocks;
+    // Ink splash (CPU): what the canvas currently holds for each block, so a
+    // frame redraws only the blocks whose reveal changed. Empty means "canvas
+    // contents unknown": the next ink frame clears and redraws everything.
+    enum : uint8_t { kInkBlockEmpty = 0, kInkBlockPartial = 1, kInkBlockFull = 2 };
+    std::vector<uint8_t> inkBlockState;
     // Close particles occupy a regular block grid. Their source coordinates
     // are implicit in vector order, so only effect-specific physics values
     // and a compact intrusive active-list link need to be stored per block.
@@ -8174,6 +8179,18 @@ private:
                 dst[0] = (BYTE)(src[0] * alpha); dst[1] = (BYTE)(src[1] * alpha);
                 dst[2] = (BYTE)(src[2] * alpha); dst[3] = (BYTE)(src[3] * alpha);
             }
+        }
+    }
+    // Zeroes exactly the canvas rectangle DrawBlock(srcX, srcY, dstX, dstY, _, bw, bh) writes.
+    inline void ClearBlock(int dstX, int dstY, int srcX, int srcY, int bw, int bh) {
+        const int y0 = dstY < 0 ? -dstY : 0;
+        const int y1 = std::min(bh, std::min(H - srcY, boundH - dstY));
+        const int x0 = dstX < 0 ? -dstX : 0;
+        const int x1 = std::min(bw, std::min(W - srcX, boundW - dstX));
+        if (x0 >= x1 || y0 >= y1) return;
+        const size_t bytes = (size_t)(x1 - x0) * sizeof(uint32_t);
+        for (int by = y0; by < y1; ++by) {
+            memset(pBits + (size_t)(dstY + by) * canvasStride + (size_t)(dstX + x0) * 4, 0, bytes);
         }
     }
     inline void DrawBlockScaled(int srcX, int srcY, int srcW, int srcH, int dstX, int dstY, int dstW,
@@ -8663,13 +8680,36 @@ private:
         const float boundary = p * 1.7f - 0.15f;
         const int dstBaseX = origLeft - boundLeft;
         const int dstBaseY = origTop - boundTop;
-        for (const auto& b : shatterBlocks) {
+        // Blocks never overlap and DrawBlock overwrites its whole rectangle,
+        // so the canvas can be kept between frames: only blocks inside the
+        // moving reveal band (a few percent of a large window) are touched,
+        // instead of clearing and copying every pixel on every frame.
+        const size_t blockCount = shatterBlocks.size();
+        if (inkBlockState.size() != blockCount) {
+            ClearCpuCanvas();
+            inkBlockState.assign(blockCount, kInkBlockEmpty);
+        }
+        for (size_t i = 0; i < blockCount; ++i) {
+            const ShatterBlock& b = shatterBlocks[i];
             const float diff = b.noiseY - boundary;
             float t = (diff - 0.04f) / (-0.04f - 0.04f);
             if (t < 0.0f) t = 0.0f;
             if (t > 1.0f) t = 1.0f;
             const float reveal = t * t * (3.0f - 2.0f * t);
-            if (reveal <= 0.01f) continue;
+            uint8_t& state = inkBlockState[i];
+            if (reveal <= 0.01f) {
+                if (state != kInkBlockEmpty) {
+                    ClearBlock(dstBaseX + b.srcX, dstBaseY + b.srcY, b.srcX, b.srcY, b.bw, b.bh);
+                    state = kInkBlockEmpty;
+                }
+                continue;
+            }
+            if (reveal >= 0.99f) {
+                if (state == kInkBlockFull) continue;
+                state = kInkBlockFull;
+            } else {
+                state = kInkBlockPartial;
+            }
             DrawBlock(b.srcX, b.srcY, dstBaseX + b.srcX, dstBaseY + b.srcY, reveal, b.bw, b.bh);
         }
     }
@@ -9760,6 +9800,8 @@ public:
             return PresentGpuQuad(CalculateSwellFrame(0.0f));
         }
         ClearCpuCanvas();
+        // The bootstrap frame draws outside the ink block bookkeeping.
+        inkBlockState.clear();
         const LONGLONG effectStartTick = ReadTelemetryCounter();
         if (!data->isRising) {
             const int dstX = origLeft - boundLeft;
@@ -9807,6 +9849,7 @@ public:
             }
             return v;
         };
+        inkBlockState.clear();
         const float aspect = (float)W / (float)std::max(1, H);
         const int fieldStep = std::max(8, std::min(W, H) / 48);
         const int drawStep = std::max(4, fieldStep / 2);
@@ -10556,7 +10599,11 @@ public:
                     presented = PresentGpuQuad(frame);
                 }
             } else {
-                ClearCpuCanvas();
+                // Ink splash keeps its canvas between frames and clears it
+                // itself when the block state is unknown.
+                const bool incrementalInk =
+                    !data->isClosing && minRestoreEffect == 1;
+                if (!incrementalInk) ClearCpuCanvas();
                 const LONGLONG effectStartTick = ReadTelemetryCounter();
                 float fade = 1.0f;
                 if (data->isClosing) {
@@ -13482,6 +13529,47 @@ static bool PrepareLaunchAnim(HWND hWnd, int nCmdShow, LONG_PTR* origExOut,
     }
     return true;
 }
+// True when a 32-bit launch snapshot holds no usable picture of the window:
+// the whole capture, title bar included, is one flat colour. That is a window
+// that hasn't painted yet (File Explorer's XAML frame is drawn by composition
+// after the first show, so PrintWindow sees only the #191919 class brush).
+// A painted window always differs somewhere: its caption, menu or content.
+static bool IsBlankLaunchSnapshot(const void* bits, int width, int height) {
+    if (!bits || width < 1 || height < 1) return true;
+    constexpr int kGrid = 64;
+    constexpr int kChannelTolerance = 3;
+    const auto* pixels = static_cast<const DWORD*>(bits);
+    const DWORD reference =
+        pixels[static_cast<size_t>(height / 2) * width + width / 2];
+    const auto closeTo = [](DWORD a, DWORD b, int shift) {
+        const int d = static_cast<int>((a >> shift) & 0xFF) -
+                      static_cast<int>((b >> shift) & 0xFF);
+        return d >= -kChannelTolerance && d <= kChannelTolerance;
+    };
+    int sampled = 0;
+    int uniform = 0;
+    for (int gy = 0; gy < kGrid; ++gy) {
+        const int y = static_cast<int>(
+            (static_cast<LONGLONG>(gy) * 2 + 1) * height / (kGrid * 2));
+        for (int gx = 0; gx < kGrid; ++gx) {
+            const int x = static_cast<int>(
+                (static_cast<LONGLONG>(gx) * 2 + 1) * width / (kGrid * 2));
+            const DWORD pixel = pixels[static_cast<size_t>(y) * width + x];
+            ++sampled;
+            if (closeTo(pixel, reference, 0) && closeTo(pixel, reference, 8) &&
+                closeTo(pixel, reference, 16)) {
+                ++uniform;
+            }
+        }
+    }
+    if (IsDiagnosticLoggingEnabled()) {
+        Wh_Log(L"Launch snapshot uniform=%d/%d source=%dx%d reference=0x%08X",
+               uniform, sampled, width, height,
+               static_cast<unsigned>(reference));
+    }
+    // 99.5%: a caption or menu strip alone is well above the remaining 0.5%.
+    return uniform * 1000 >= sampled * 995;
+}
 static bool CaptureLaunchSnapshot(HWND hWnd, ULONG_PTR* snapshotTokenOut) {
     if (!hWnd || !snapshotTokenOut ||
         GetWindowThreadProcessId(hWnd, nullptr) != GetCurrentThreadId() ||
@@ -13515,6 +13603,22 @@ static bool CaptureLaunchSnapshot(HWND hWnd, ULONG_PTR* snapshotTokenOut) {
                     bits = nullptr;
                 } else {
                     GdiFlush();
+                    if (IsBlankLaunchSnapshot(bits, width, height)) {
+                        // PrintWindow can't see composition-only content (File
+                        // Explorer's XAML frame behind a translucent backdrop,
+                        // for example) and returns black. Animating that paints
+                        // a black splash over the window, so let it show
+                        // natively instead.
+                        if (IsDiagnosticLoggingEnabled()) {
+                            Wh_Log(L"Launch snapshot blank hwnd=%p source=%dx%d",
+                                   hWnd, width, height);
+                        }
+                        SelectObject(hMemoryDC, hOldBitmap);
+                        hOldBitmap = nullptr;
+                        DeleteObject(hBitmap);
+                        hBitmap = nullptr;
+                        bits = nullptr;
+                    }
                 }
             }
         }

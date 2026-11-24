@@ -143,6 +143,8 @@ function Invoke-Cycle($h, [string]$label) {
     }
 }
 
+# powershell -File passes "-Targets a,b" as one string.
+$Targets = @($Targets | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 [WhDebugLog]::Start(); Start-Sleep -Milliseconds 400
 foreach ($name in $Targets) {
     $spec = $specs[$name]
