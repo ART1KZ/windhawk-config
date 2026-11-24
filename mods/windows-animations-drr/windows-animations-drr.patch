@@ -1,5 +1,5 @@
 diff --git a/upstream.wh.cpp b/windows-animations-drr.wh.cpp
-index e1b2b72..5a833ff 100644
+index e1b2b72..fbfa0c3 100644
 --- a/upstream.wh.cpp
 +++ b/windows-animations-drr.wh.cpp
 @@ -1,8 +1,8 @@
@@ -10,7 +10,7 @@ index e1b2b72..5a833ff 100644
 +// @name            Windows Animations (fork)
  // @description     Smooth minimize, restore, close, switch animations for windows.
 -// @version         1.3.7
-+// @version         1.3.7-fork.2
++// @version         1.3.7-fork.3
  // @author          ReDrag
  // @github          https://github.com/redrag2105
  // @donateUrl       https://ko-fi.com/redrag2105
@@ -492,7 +492,94 @@ index e1b2b72..5a833ff 100644
      if (!data || !StartWorkerThread(SwitchingAnimThread, data)) {
          Wh_Log(L"Switch animation worker failed hwnd=%p", hWnd);
          // The repair helper itself upgrades active AccentBlur to full repair.
-@@ -10082,6 +10414,12 @@ public:
+@@ -7704,6 +8036,11 @@ private:
+     bool usingGpuBackend = false;
+     GpuEffectPresenter gpuPresenter;
+     std::vector<ShatterBlock> shatterBlocks;
++    // Ink splash (CPU): what the canvas currently holds for each block, so a
++    // frame redraws only the blocks whose reveal changed. Empty means "canvas
++    // contents unknown": the next ink frame clears and redraws everything.
++    enum : uint8_t { kInkBlockEmpty = 0, kInkBlockPartial = 1, kInkBlockFull = 2 };
++    std::vector<uint8_t> inkBlockState;
+     // Close particles occupy a regular block grid. Their source coordinates
+     // are implicit in vector order, so only effect-specific physics values
+     // and a compact intrusive active-list link need to be stored per block.
+@@ -7844,6 +8181,18 @@ private:
+             }
+         }
+     }
++    // Zeroes exactly the canvas rectangle DrawBlock(srcX, srcY, dstX, dstY, _, bw, bh) writes.
++    inline void ClearBlock(int dstX, int dstY, int srcX, int srcY, int bw, int bh) {
++        const int y0 = dstY < 0 ? -dstY : 0;
++        const int y1 = std::min(bh, std::min(H - srcY, boundH - dstY));
++        const int x0 = dstX < 0 ? -dstX : 0;
++        const int x1 = std::min(bw, std::min(W - srcX, boundW - dstX));
++        if (x0 >= x1 || y0 >= y1) return;
++        const size_t bytes = (size_t)(x1 - x0) * sizeof(uint32_t);
++        for (int by = y0; by < y1; ++by) {
++            memset(pBits + (size_t)(dstY + by) * canvasStride + (size_t)(dstX + x0) * 4, 0, bytes);
++        }
++    }
+     inline void DrawBlockScaled(int srcX, int srcY, int srcW, int srcH, int dstX, int dstY, int dstW,
+                                 int dstH, float alpha) {
+         if (dstW < 1 || dstH < 1 || srcW < 1 || srcH < 1 || alpha <= 0.0f) return;
+@@ -8331,13 +8680,36 @@ private:
+         const float boundary = p * 1.7f - 0.15f;
+         const int dstBaseX = origLeft - boundLeft;
+         const int dstBaseY = origTop - boundTop;
+-        for (const auto& b : shatterBlocks) {
++        // Blocks never overlap and DrawBlock overwrites its whole rectangle,
++        // so the canvas can be kept between frames: only blocks inside the
++        // moving reveal band (a few percent of a large window) are touched,
++        // instead of clearing and copying every pixel on every frame.
++        const size_t blockCount = shatterBlocks.size();
++        if (inkBlockState.size() != blockCount) {
++            ClearCpuCanvas();
++            inkBlockState.assign(blockCount, kInkBlockEmpty);
++        }
++        for (size_t i = 0; i < blockCount; ++i) {
++            const ShatterBlock& b = shatterBlocks[i];
+             const float diff = b.noiseY - boundary;
+             float t = (diff - 0.04f) / (-0.04f - 0.04f);
+             if (t < 0.0f) t = 0.0f;
+             if (t > 1.0f) t = 1.0f;
+             const float reveal = t * t * (3.0f - 2.0f * t);
+-            if (reveal <= 0.01f) continue;
++            uint8_t& state = inkBlockState[i];
++            if (reveal <= 0.01f) {
++                if (state != kInkBlockEmpty) {
++                    ClearBlock(dstBaseX + b.srcX, dstBaseY + b.srcY, b.srcX, b.srcY, b.bw, b.bh);
++                    state = kInkBlockEmpty;
++                }
++                continue;
++            }
++            if (reveal >= 0.99f) {
++                if (state == kInkBlockFull) continue;
++                state = kInkBlockFull;
++            } else {
++                state = kInkBlockPartial;
++            }
+             DrawBlock(b.srcX, b.srcY, dstBaseX + b.srcX, dstBaseY + b.srcY, reveal, b.bw, b.bh);
+         }
+     }
+@@ -9428,6 +9800,8 @@ public:
+             return PresentGpuQuad(CalculateSwellFrame(0.0f));
+         }
+         ClearCpuCanvas();
++        // The bootstrap frame draws outside the ink block bookkeeping.
++        inkBlockState.clear();
+         const LONGLONG effectStartTick = ReadTelemetryCounter();
+         if (!data->isRising) {
+             const int dstX = origLeft - boundLeft;
+@@ -9475,6 +9849,7 @@ public:
+             }
+             return v;
+         };
++        inkBlockState.clear();
+         const float aspect = (float)W / (float)std::max(1, H);
+         const int fieldStep = std::max(8, std::min(W, H) / 48);
+         const int drawStep = std::max(4, fieldStep / 2);
+@@ -10082,6 +10457,12 @@ public:
          return true;
      }
      void RunLoop() {
@@ -505,7 +592,7 @@ index e1b2b72..5a833ff 100644
          LARGE_INTEGER qpcFreq, qpcStart, qpcNow;
          QueryPerformanceFrequency(&qpcFreq);
          QueryPerformanceCounter(&qpcStart);
-@@ -10155,8 +10493,15 @@ public:
+@@ -10155,8 +10536,15 @@ public:
                  DispatchMessageW(&msg);
              }
              if (!data->isClosing) TryReverseToWantedDirection(qpcFreq, qpcStart);
@@ -522,7 +609,7 @@ index e1b2b72..5a833ff 100644
              const LONGLONG pacingWaitStart =
                  telemetryEnabled && waitForFramePacing ? []() {
                      LARGE_INTEGER counter{};
-@@ -10167,8 +10512,13 @@ public:
+@@ -10167,8 +10555,13 @@ public:
                  RecordTelemetryFrameSample(pacingWaitStart, false);
                  break;
              }
@@ -537,7 +624,20 @@ index e1b2b72..5a833ff 100644
              }
              // A minimize/restore request can reverse while the worker is
              // sleeping for the next refresh. Apply it before calculating this
-@@ -10252,11 +10602,19 @@ public:
+@@ -10206,7 +10599,11 @@ public:
+                     presented = PresentGpuQuad(frame);
+                 }
+             } else {
+-                ClearCpuCanvas();
++                // Ink splash keeps its canvas between frames and clears it
++                // itself when the block state is unknown.
++                const bool incrementalInk =
++                    !data->isClosing && minRestoreEffect == 1;
++                if (!incrementalInk) ClearCpuCanvas();
+                 const LONGLONG effectStartTick = ReadTelemetryCounter();
+                 float fade = 1.0f;
+                 if (data->isClosing) {
+@@ -10252,11 +10649,19 @@ public:
                  // refresh timer only limits how often frames are submitted.
                  FlushDwmOrYield();
              }
@@ -558,7 +658,7 @@ index e1b2b72..5a833ff 100644
                  if (nextFrameDeadline <= afterPresent.QuadPart) {
                      // Rendering already consumed this deadline. Discard all
                      // missed slots and rebase to completion time so a slow
-@@ -10271,7 +10629,7 @@ public:
+@@ -10271,7 +10676,7 @@ public:
                  if (!data->isClosing && TryReverseToWantedDirection(qpcFreq, qpcStart)) continue;
                  break;
              }
@@ -567,7 +667,7 @@ index e1b2b72..5a833ff 100644
                  (!presentingFirstFrame || !firstFrameDwmSynchronized)) {
                  FlushDwmOrYield();
              }
-@@ -14492,4 +14850,7 @@ void Wh_ModUninit() {
+@@ -14492,4 +14897,7 @@ void Wh_ModUninit() {
      }
      CloseSharedEffectShuffleState();
      CloseSharedState();

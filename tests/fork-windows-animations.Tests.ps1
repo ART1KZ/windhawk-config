@@ -17,6 +17,18 @@ Assert-True ($wa -notmatch 'wait_\(1, &clockEvent_, 34\)') 'windows-animations: 
 Assert-True ($wa -match 'if \(!boost_ \|\| !wait_\) return;') 'windows-animations: missing dcomp exports fall back silently'
 Assert-True ($wa -notmatch 'DXGIDisableVBlankVirtualization') 'windows-animations: never disables vblank virtualization (process-wide, irreversible)'
 
+# --- CPU ink splash redraws only changed blocks (measured 2026-11-24: 5.7 -> 3.0 ms per frame at 2778x1789) ---
+$ink = [regex]::Match($wa, '(?s)void RenderInkSplash\(float progress\) \{.*?\n    \}').Value
+Assert-True ($ink -ne '') 'ink splash: RenderInkSplash found'
+Assert-True ($ink -match 'inkBlockState\.size\(\) != blockCount' -and $ink -match 'ClearCpuCanvas\(\)') 'ink splash: unknown canvas state clears and redraws everything once'
+Assert-True ($ink -match 'if \(state == kInkBlockFull\) continue;') 'ink splash: fully revealed blocks are not copied again'
+Assert-True ($ink -match 'ClearBlock\(') 'ink splash: a block that leaves the reveal band is erased'
+Assert-True ($wa -match 'if \(!incrementalInk\) ClearCpuCanvas\(\);') 'ink splash: the frame loop keeps the ink canvas between frames'
+$bootstrap = [regex]::Match($wa, '(?s)bool ShowInkBootstrapFrame\(\) \{.*?\n    \}').Value
+Assert-True ($bootstrap -match 'inkBlockState\.clear\(\)') 'ink splash: the bootstrap frame invalidates the block state'
+$precalc = [regex]::Match($wa, '(?s)bool PrecalcInkSplash\(\) \{.*?\n    \}').Value
+Assert-True ($precalc -match 'inkBlockState\.clear\(\)') 'ink splash: new blocks invalidate the block state'
+
 # --- Alt+Tab responsiveness (user request: delay before the list and after releasing Alt) ---
 Assert-True ($wa -match 'constexpr float SwitchStartScale = 0\.97f;') 'alt-tab: switch starts at 97% scale'
 Assert-True ($wa -match 'constexpr float SwitchStartOpacity = 0\.45f;') 'alt-tab: switch starts 45% visible, not from fully transparent'
