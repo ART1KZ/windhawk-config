@@ -28,12 +28,31 @@ Assert-True ($loop -ne '') 'instant-show: animation loop found'
 $fadeBlock = Get-BraceBlock $loop $loop.IndexOf('if (useFade)')
 Assert-True ($fadeBlock -ne '') 'instant-show: fade block inside the loop found'
 Assert-True ($fadeBlock -notmatch 'DwmFlush') 'instant-show: DwmFlush is not limited to fade frames inside the loop'
-Assert-True ($loop -match 'DwmFlush\(\);') 'instant-show: every frame is aligned to composition with DwmFlush'
+Assert-True ($loop -match 'FlushComposition\(\)') 'instant-show: every frame is aligned to composition (DwmFlush via FlushComposition)'
 Assert-True ($src -match 'DwmGetCompositionTimingInfo') 'instant-show: cap decision uses the real refresh period'
 Assert-True ($anim -notmatch 'frameSeconds \* 0\.25') 'instant-show: no quarter-frame heuristic (it slept at frameRate == refresh rate)'
 
+# Display changes: Explorer repositions the taskbar with animate=false (monitor
+# plugged in, resolution or refresh rate change). Animating those, with a DwmFlush
+# per frame while DWM reconfigures, froze the taskbar thread for 0.4-2 s per call.
+Assert-True ($hook -match 'if \(!animate\b') 'instant-show: a non-animated reposition (animate=false) is passed through without the custom animation'
+$passThrough = Get-BraceBlock $hook $hook.IndexOf('if (!animate')
+Assert-True ($passThrough -match 'TrayUI_SlideWindow_Original\([^;]*false\)' -and $passThrough -match 'g_animationGeneration' -and $passThrough -notmatch 'DwmFlush') 'instant-show: the pass-through snaps without flushes and cancels a running animation'
+Assert-True ($hook.IndexOf('if (!animate') -lt $hook.IndexOf('ScopedTaskbarRefreshBoost')) 'instant-show: animate=false is checked before the boost and the setup flushes'
+$flushFrame = Get-BraceBlock $src $src.IndexOf('bool FlushComposition(')
+Assert-True ($flushFrame -match 'DwmFlush\(\)' -and $flushFrame -match 'kCompositionStallSeconds') 'instant-show: FlushComposition times DwmFlush and detects a stalled composition'
+Assert-True ($loop -match 'if \(!FlushComposition\(\)\)' -and $loop -notmatch 'DwmFlush\(\);') 'instant-show: the animation loop ends early when composition stalls'
+Assert-True ($hook -match 'IsCompositionStalled\(\)') 'instant-show: right after a stall the taskbar snaps instead of animating'
+# Explorer slides with animate=true too during a display change, and the first
+# DwmFlush alone then blocks ~1.4 s, so the change is detected before any flush.
+$sigAt = $src.IndexOf('std::wstring GetDisplaySignature(')
+$sigFn = if ($sigAt -ge 0) { Get-BraceBlock $src $sigAt } else { '' }
+Assert-True ($sigFn -match 'EnumDisplayMonitors' -and $sigFn -match 'rcMonitor' -and $sigFn -match 'dmDisplayFrequency' -and $sigFn -match 'dmPelsWidth') 'instant-show: the display signature covers every monitor, its position, resolution and refresh rate'
+$changedAt = $hook.IndexOf('DisplayChangedSinceLastSlide()')
+Assert-True ($changedAt -ge 0 -and $changedAt -lt $hook.IndexOf('if (!animate') -and $changedAt -lt $hook.IndexOf('FlushComposition()')) 'instant-show: every slide updates the display signature before the snap decision and any flush'
+
 # DRR boost taken before the setup flushes, not inside the animation
-$firstFlush = $hook.IndexOf('DwmFlush')
+$firstFlush = $hook.IndexOf('FlushComposition()')
 $boostAt = $hook.IndexOf('ScopedTaskbarRefreshBoost')
 Assert-True ($boostAt -ge 0 -and $boostAt -lt $firstFlush) 'instant-show: boost requested at the start of TrayUI_SlideWindow_Hook, before the setup DwmFlush'
 Assert-True ($anim -notmatch 'ScopedTaskbarRefreshBoost') 'instant-show: no second, late boost inside DoCustomAnimation'
