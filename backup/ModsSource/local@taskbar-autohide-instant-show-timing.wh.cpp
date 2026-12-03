@@ -2,7 +2,7 @@
 // @id              taskbar-autohide-instant-show-timing
 // @name            Taskbar Auto-Hide Instant Show (fork)
 // @description     Removes the delay before the taskbar appears with custom animation types (none, slide, elastic, bounce, fade, slide+fade, overshoot)
-// @version         2.2-fork.1
+// @version         2.2-fork.3
 // @author          Bo0ii
 // @github          https://github.com/Bo0ii
 // @homepage        https://github.com/Bo0ii/windhawk-mods
@@ -127,6 +127,8 @@ For all other modes, use *Show/Hide duration (ms)* to control timing.
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <string>
 #include <vector>
 
 #ifndef M_PI
@@ -322,6 +324,92 @@ double GetRefreshPeriodSeconds() {
            static_cast<double>(frequency.QuadPart);
 }
 
+// While Windows reconfigures the display (a monitor plugged in or out, a
+// resolution or refresh rate change), DwmFlush blocks for 0.4-2 s per call,
+// and the taskbar thread with it. A flush that long means no frame of the
+// animation would be visible anyway, so the taskbar snaps to its end position.
+constexpr double kCompositionStallSeconds = 0.1;
+// A display change repositions the taskbar several times in a row, so slides
+// right after a stall snap too, without waiting on DWM again.
+constexpr double kCompositionStallCooldownSeconds = 2.0;
+std::atomic<double> g_compositionStalledUntil{0.0};
+
+bool IsCompositionStalled() {
+    return TimerGetSeconds() < g_compositionStalledUntil.load();
+}
+
+// Every monitor with its position, resolution and refresh rate.
+std::wstring GetDisplaySignature() {
+    std::wstring signature;
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR monitor, HDC, LPRECT, LPARAM param) -> BOOL {
+            MONITORINFOEXW monitorInfo{};
+            monitorInfo.cbSize = sizeof(monitorInfo);
+            if (!GetMonitorInfoW(monitor, &monitorInfo)) {
+                return TRUE;
+            }
+            DEVMODEW mode{};
+            mode.dmSize = sizeof(mode);
+            EnumDisplaySettingsW(monitorInfo.szDevice, ENUM_CURRENT_SETTINGS,
+                                 &mode);
+            const RECT& rc = monitorInfo.rcMonitor;
+            auto& out = *reinterpret_cast<std::wstring*>(param);
+            out += monitorInfo.szDevice;
+            for (long value : {static_cast<long>(rc.left), static_cast<long>(rc.top),
+                               static_cast<long>(rc.right), static_cast<long>(rc.bottom),
+                               static_cast<long>(mode.dmPelsWidth),
+                               static_cast<long>(mode.dmPelsHeight),
+                               static_cast<long>(mode.dmDisplayFrequency)}) {
+                out += L',';
+                out += std::to_wstring(value);
+            }
+            out += L';';
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&signature));
+    return signature;
+}
+
+std::mutex g_displaySignatureMutex;
+std::wstring g_lastDisplaySignature;
+
+// True when the displays changed since the previous slide: Explorer is
+// re-laying out the taskbar for a display change (and slides with
+// animate=true too), while DWM is still reconfiguring. Starts the same
+// cooldown as a stalled flush, so the change is caught before any DwmFlush.
+bool DisplayChangedSinceLastSlide() {
+    std::wstring signature = GetDisplaySignature();
+    std::lock_guard<std::mutex> lock(g_displaySignatureMutex);
+    const bool changed = !g_lastDisplaySignature.empty() &&
+                         signature != g_lastDisplaySignature;
+    g_lastDisplaySignature = std::move(signature);
+    if (changed) {
+        g_compositionStalledUntil =
+            TimerGetSeconds() + kCompositionStallCooldownSeconds;
+        Wh_Log(L"Displays changed, the taskbar snaps instead of animating");
+    }
+    return changed;
+}
+
+// DwmFlush that reports a stalled composition: returns false (without
+// flushing during the cooldown) so callers stop animating.
+bool FlushComposition() {
+    if (IsCompositionStalled()) {
+        return false;
+    }
+    const double start = TimerGetSeconds();
+    DwmFlush();
+    const double now = TimerGetSeconds();
+    if (now - start < kCompositionStallSeconds) {
+        return true;
+    }
+    g_compositionStalledUntil = now + kCompositionStallCooldownSeconds;
+    Wh_Log(L"Composition stalled for %d ms, the taskbar snaps instead of animating",
+           static_cast<int>((now - start) * 1000.0));
+    return false;
+}
+
 void DoCustomAnimation(HWND hWnd,
                        const RECT* startRect,
                        const RECT* endRect,
@@ -366,7 +454,7 @@ void DoCustomAnimation(HWND hWnd,
                              originalExStyle | WS_EX_LAYERED);
         }
         SetLayeredWindowAttributes(hWnd, 0, show ? 0 : 255, LWA_ALPHA);
-        DwmFlush();
+        FlushComposition();
     }
 
     if (useFade && !usePosition && show) {
@@ -455,8 +543,9 @@ void DoCustomAnimation(HWND hWnd,
         }
 
         // One frame per composition in every mode: the update above becomes
-        // visible on the next vblank, at whatever rate DWM is running.
-        DwmFlush();
+        // visible on the next vblank, at whatever rate DWM is running. A
+        // stalled composition ends the animation: the code below snaps.
+        if (!FlushComposition()) break;
 
         if (t >= 1.0) break;
 
@@ -495,12 +584,12 @@ void DoCustomAnimation(HWND hWnd,
     if (useFade) {
         if (!show) {
             SetLayeredWindowAttributes(hWnd, 0, 0, LWA_ALPHA);
-            DwmFlush();
+            FlushComposition();
             SetWindowPos(hWnd, NULL, endRect->left, endRect->top,
                          endRect->right - endRect->left,
                          endRect->bottom - endRect->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
-            DwmFlush();
+            FlushComposition();
         }
 
         // Remove WS_EX_LAYERED while window is either:
@@ -508,7 +597,7 @@ void DoCustomAnimation(HWND hWnd,
         //   - at full alpha (show) — seamless transition
         if (!(originalExStyle & WS_EX_LAYERED)) {
             SetWindowLongPtr(hWnd, GWL_EXSTYLE, originalExStyle);
-            DwmFlush();
+            FlushComposition();
         }
 
         // Only restore full alpha if window was already layered
@@ -531,7 +620,22 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
                                     HMONITOR monitor,
                                     bool show,
                                     bool animate) {
-    Wh_Log(L"> show=%d animType=%d", show, g_settings.animationType);
+    Wh_Log(L"> show=%d animate=%d animType=%d", show, animate,
+           g_settings.animationType);
+
+    // Called on every slide so the signature stays current.
+    const bool displayChanged = DisplayChangedSinceLastSlide();
+
+    if (!animate || displayChanged || IsCompositionStalled()) {
+        // Explorer repositions the taskbar without animation when the display
+        // changes (a monitor plugged in, resolution or refresh rate); right
+        // after a composition stall the display is still being reconfigured.
+        // Snap like Windows does and cancel an animation that may be running
+        // further up this thread's stack (SetWindowPos can re-enter here).
+        ++g_animationGeneration;
+        TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show, false);
+        return;
+    }
 
     if (g_settings.animationType == -1) {
         // No animation — snap to final position instantly.
@@ -567,7 +671,7 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
                 SetWindowLongPtr(hWnd, GWL_EXSTYLE,
                                  exStyle | WS_EX_LAYERED);
             SetLayeredWindowAttributes(hWnd, 0, 0, LWA_ALPHA);
-            DwmFlush();
+            FlushComposition();
 
             TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show,
                                         false);
@@ -584,7 +688,7 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
             } else {
                 SetLayeredWindowAttributes(hWnd, 0, 0, LWA_ALPHA);
             }
-            DwmFlush();
+            FlushComposition();
 
             DoCustomAnimation(hWnd, &startRect, rect, show, animGen);
         } else {
@@ -990,6 +1094,10 @@ BOOL Wh_ModInit() {
     Wh_Log(L">");
 
     LoadSettings();
+
+    // Baseline for DisplayChangedSinceLastSlide, so the first slide after a
+    // display change is caught too.
+    g_lastDisplaySignature = GetDisplaySignature();
 
     g_winVersion = GetExplorerVersion();
     if (g_winVersion == WinVersion::Unsupported) {
