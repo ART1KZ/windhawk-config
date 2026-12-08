@@ -25,9 +25,9 @@ Assert-True ($anim -notmatch 'Sleep_Original\(') 'instant-show: no coarse Sleep 
 Assert-True ($anim -match 'CREATE_WAITABLE_TIMER_HIGH_RESOLUTION') 'instant-show: frame cap uses a high-resolution waitable timer'
 $loop = Get-BraceBlock $anim $anim.IndexOf('for (;;)')
 Assert-True ($loop -ne '') 'instant-show: animation loop found'
-$fadeBlock = Get-BraceBlock $loop $loop.IndexOf('if (useFade)')
-Assert-True ($fadeBlock -ne '') 'instant-show: fade block inside the loop found'
-Assert-True ($fadeBlock -notmatch 'DwmFlush') 'instant-show: DwmFlush is not limited to fade frames inside the loop'
+$frame = Get-BraceBlock $src $src.IndexOf('void ApplySlideFrame(')
+Assert-True ($frame -ne '' -and $loop -match 'ApplySlideFrame\(') 'instant-show: one frame of the animation is applied by ApplySlideFrame'
+Assert-True ($frame -notmatch 'DwmFlush|FlushComposition') 'instant-show: applying a frame never waits for composition (pacing is the caller''s job)'
 Assert-True ($loop -match 'FlushComposition\(\)') 'instant-show: every frame is aligned to composition (DwmFlush via FlushComposition)'
 Assert-True ($src -match 'DwmGetCompositionTimingInfo') 'instant-show: cap decision uses the real refresh period'
 Assert-True ($anim -notmatch 'frameSeconds \* 0\.25') 'instant-show: no quarter-frame heuristic (it slept at frameRate == refresh rate)'
@@ -50,6 +50,29 @@ $sigFn = if ($sigAt -ge 0) { Get-BraceBlock $src $sigAt } else { '' }
 Assert-True ($sigFn -match 'EnumDisplayMonitors' -and $sigFn -match 'rcMonitor' -and $sigFn -match 'dmDisplayFrequency' -and $sigFn -match 'dmPelsWidth') 'instant-show: the display signature covers every monitor, its position, resolution and refresh rate'
 $changedAt = $hook.IndexOf('DisplayChangedSinceLastSlide()')
 Assert-True ($changedAt -ge 0 -and $changedAt -lt $hook.IndexOf('if (!animate') -and $changedAt -lt $hook.IndexOf('FlushComposition()')) 'instant-show: every slide updates the display signature before the snap decision and any flush'
+
+# Asynchronous animation: TrayUI::SlideWindow must return at once. The synchronous
+# loop kept the taskbar thread from answering messages for ~250 ms on every show
+# and hide (measured 9 Dec 2026); now a pump thread paces frames and posts them.
+Assert-True ($hook -match 'StartSlideAsync\(') 'instant-show: the hook starts the custom animation asynchronously'
+$start = Get-BraceBlock $src $src.IndexOf('bool StartSlideAsync(')
+Assert-True ($start -ne '' -and $start -notmatch 'for \(;;\)' -and $start -match 'SetEvent\(') 'instant-show: StartSlideAsync only registers the animation and wakes the pump'
+$pump = Get-BraceBlock $src $src.IndexOf('DWORD WINAPI SlidePumpThreadProc(')
+Assert-True ($pump -match 'FlushComposition\(\)' -and $pump -match 'PostMessageW?\(' -and $pump -notmatch 'SetWindowPos') 'instant-show: the pump thread waits for composition and posts frames; it never moves the window itself'
+$onFrame = Get-BraceBlock $src $src.IndexOf('void OnSlideFrame(')
+Assert-True ($onFrame -match 'ApplySlideFrame\(' -and $onFrame -notmatch 'DwmFlush|FlushComposition\(\)|for \(;;\)') 'instant-show: a frame message applies one step on the taskbar thread without waiting'
+$finish = Get-BraceBlock $src $src.IndexOf('void FinishSlide(')
+Assert-True ($finish -match 'TrayUI_SlideWindow_Original\([^;]*false\)' -and $finish -match 'g_slideHookCalls') 'instant-show: a finished hide hands over to Windows unless a newer slide superseded it'
+Assert-True ($hook -match 'CancelSlide\(' -and $hook -match 'IsSameSlideRunning\(') 'instant-show: a new slide cancels the running one, a repeated identical request does not restart it'
+$uninit = Get-BraceBlock $src $src.IndexOf('void Wh_ModBeforeUninit(')
+Assert-True ($uninit -match 'StopSlideAnimations\(\)') 'instant-show: unloading finishes running animations and stops the pump thread while the hooks are still in place'
+# Explorer's WM_WINDOWPOSCHANGING handler puts the taskbar back unless Explorer itself is
+# sliding it, so frames that arrive after SlideWindow returned only faded in place.
+$subclass = Get-BraceBlock $src $src.IndexOf('LRESULT CALLBACK SlideTaskbarSubclassProc(')
+Assert-True ($subclass -match 'WM_WINDOWPOSCHANGING' -and $subclass -match 'g_slideSelfMove == hWnd' -and $subclass -match 'DefSubclassProc') 'instant-show: the animation''s own moves keep their position against Explorer''s clamp'
+Assert-True ($onFrame -match 'ScopedSlideSelfMove' -and $start -match 'EnsureSlideSubclass\(') 'instant-show: frames move the taskbar under the self-move guard, and only a subclassed taskbar animates asynchronously'
+Assert-True ($hook -match 'DoCustomAnimation\(') 'instant-show: the synchronous animation stays as the fallback'
+Assert-True ($src -match '@version\s+2\.2-fork\.4') 'instant-show: version is fork.4'
 
 # DRR boost taken before the setup flushes, not inside the animation
 $firstFlush = $hook.IndexOf('FlushComposition()')
