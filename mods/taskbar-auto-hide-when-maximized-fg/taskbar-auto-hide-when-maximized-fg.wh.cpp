@@ -675,6 +675,26 @@ bool IsWindowThreadInMenuMode(HWND hWnd) {
     return found;
 }
 
+// Fork: a popup menu (a context menu inside an app, or a tray icon's menu;
+// Qt, Electron and WPF menus are activated top-level popups).
+bool IsPopupMenuWindow(HWND hWnd) {
+    LONG style = GetWindowLong(hWnd, GWL_STYLE);
+    LONG exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+    return GetClassWord(hWnd, GCW_ATOM) == 32768 ||
+           ((style & WS_POPUP) && (style & WS_CAPTION) != WS_CAPTION &&
+            (exStyle & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW)) ==
+                (WS_EX_TOPMOST | WS_EX_TOOLWINDOW));
+}
+
+// Fork: whether the taskbar is on screen right now (not slid away).
+bool IsTaskbarOnScreen(HWND hTaskbarWnd, const MONITORINFO* monitorInfo) {
+    RECT rc, visible;
+    return GetWindowRect(hTaskbarWnd, &rc) &&
+           IntersectRect(&visible, &rc, &monitorInfo->rcMonitor) &&
+           (visible.bottom - visible.top) * 2 >= rc.bottom - rc.top &&
+           (visible.right - visible.left) * 2 >= rc.right - rc.left;
+}
+
 bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
     if (g_settings.primaryMonitorOnly &&
         monitor != MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY)) {
@@ -709,14 +729,19 @@ bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
             // taskbar is shown.
             if (hForegroundWnd && !IsShellTransientWindow(hForegroundWnd) &&
                 IsWindowThreadInMenuMode(hForegroundWnd)) {
-                // A tray icon's menu is open: keep the taskbar under it.
-                return true;
+                // A menu is open: leave the taskbar as it is (shown under a
+                // tray icon's menu, hidden under an app's context menu).
+                return IsTaskbarOnScreen(hTaskbarWnd, &monitorInfo);
             }
             HWND hLastWnd = g_lastWorkForegroundWnd;
             hForegroundWnd = (hLastWnd && IsWindow(hLastWnd) &&
                               IsWindowVisible(hLastWnd) && !IsIconic(hLastWnd))
                                  ? hLastWnd
                                  : nullptr;
+        } else if (IsPopupMenuWindow(hForegroundWnd)) {
+            // A menu is not a window the user works in: leave the taskbar as
+            // it is, and don't remember the menu as the last work window.
+            return IsTaskbarOnScreen(hTaskbarWnd, &monitorInfo);
         } else {
             g_lastWorkForegroundWnd = hForegroundWnd;
         }

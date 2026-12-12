@@ -61,3 +61,4 @@ Assert-True (([regex]::Matches($src, 'bool keepShown = !g_unloading && ShouldKee
 Assert-True ((Get-ForkOrigins)['taskbar-auto-hide-when-maximized-fg'] -eq 'taskbar-auto-hide-when-maximized') 'autohide: fork registered with install-fork.ps1'
 # Review fix: tray menus that are not standard Windows menus (Qt, WPF) keep the taskbar shown too
 Assert-True ($src -match '(?s)bool IsWindowThreadInMenuMode\(.*?EnumThreadWindows\(.*?WS_POPUP') 'auto-hide-fg: a visible popup of the invisible foreground''s thread counts as an open menu'
+Assert-True ($src -match '(?s)else if \(IsPopupMenuWindow\(hForegroundWnd\)\) \{.*?return IsTaskbarOnScreen\(') 'auto-hide-fg: a popup menu in front leaves the taskbar as it is (hidden under an app context menu, shown under a tray menu)'
