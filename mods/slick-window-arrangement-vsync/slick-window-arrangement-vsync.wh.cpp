@@ -2,7 +2,7 @@
 // @id              slick-window-arrangement-vsync
 // @name            Slick Window Arrangement (fork)
 // @description     Make window arrangement more slick and pleasant with a sliding animation and snapping
-// @version         1.0.2-fork.2
+// @version         1.0.2-fork.3
 // @author          m417z
 // @github          https://github.com/m417z
 // @twitter         https://twitter.com/m417z
@@ -637,6 +637,8 @@ struct SlideFramePumpState {
     HWND hWnd = nullptr;
     std::atomic<bool> stop{false};
     std::atomic<bool> framePending{false};
+    // Set when the pump thread is gone: no more frames will come.
+    std::atomic<bool> exited{false};
 };
 
 struct SlideFramePumpParam {
@@ -662,9 +664,11 @@ static void RunSlideFramePump(const std::shared_ptr<SlideFramePumpState>& state)
             boost = nullptr;
         }
     }
+    bool boosted = boost != nullptr;
 
     ULONGLONG lastPost = 0;
     ULONGLONG lastProgress = GetTickCount64();
+    int repostsSinceProgress = 0;
     while (!state->stop && !g_uninitializing) {
         // One frame per composition. The compositor clock ticks at the real
         // (boosted) refresh rate; DwmFlush is the fallback.
@@ -682,31 +686,50 @@ static void RunSlideFramePump(const std::shared_ptr<SlideFramePumpState>& state)
             // frame message is in flight, so a busy window gets the next
             // frame when it is ready instead of a backlog.
             lastProgress = now;
+            repostsSinceProgress = 0;
+            if (boost && !boosted) {
+                // The window thread is back after a stall: boost again.
+                boosted = SUCCEEDED(boost(TRUE));
+            }
             if (!PostMessage(state->hWnd, g_slideFrameRegisteredMessage, 0, 0)) {
                 break;
             }
             lastPost = now;
+            continue;
         }
-        else if (now - lastProgress > 1000) {
-            // Hung window thread: stop waking up and release the boost.
-            break;
+
+        // Busy or hung window thread: release the boost and wake up rarely,
+        // but keep the slide alive. Like upstream's WM_TIMER, the glide goes
+        // on when the thread pumps messages again; leaving here would freeze
+        // it halfway and leave the window subclassed.
+        const bool stalled = now - lastProgress > 1000;
+        if (stalled && boosted) {
+            boost(FALSE);
+            boosted = false;
         }
-        else if (now - lastPost > 150) {
+        if (now - lastPost > (stalled ? 1000u : 150u) && repostsSinceProgress < 16) {
             // A message loop may have removed the frame message without
             // dispatching it (WM_TIMER could not be lost this way): re-post.
+            // Capped, so a hung thread's queue does not fill up with frames.
             if (!PostMessage(state->hWnd, g_slideFrameRegisteredMessage, 0, 0)) {
                 break;
             }
             lastPost = now;
+            repostsSinceProgress++;
+        }
+        if (stalled) {
+            Sleep(100);
         }
     }
 
-    if (boost) {
+    if (boosted) {
         boost(FALSE);
     }
     if (dcomp) {
         FreeLibrary(dcomp);
     }
+    // The window thread ends the slide on its next frame message.
+    state->exited = true;
 }
 
 DWORD WINAPI SlideFramePumpThread(LPVOID param)
@@ -786,6 +809,25 @@ public:
 
     // Set while OnSlideFrame runs SlideNextFrame (re-entrancy guard).
     bool inFrame = false;
+    // Killed by a nested message while SlideNextFrame runs. The entry is
+    // erased by OnSlideFrame once SlideNextFrame has returned, never under it.
+    bool killed = false;
+
+    // Stops the frames now; the object stays alive until it is erased.
+    void Kill() {
+        killed = true;
+        if (framePump) {
+            framePump->stop = true;
+        }
+        if (timerId) {
+            KillTimer(nullptr, timerId);
+        }
+    }
+
+    // The pump thread is gone (PostMessage failed): no more frames come.
+    bool FramePumpExited() const {
+        return framePump && framePump->exited;
+    }
 
     // Lets the pump thread post the next frame.
     void FrameHandled() {
@@ -994,13 +1036,22 @@ void UnsubclassWindow(HWND hWnd)
 bool KillWindowSlideTimer(HWND hWnd)
 {
     auto it = g_winSlideTimers.find(hWnd);
-    if (it == g_winSlideTimers.end()) {
+    if (it == g_winSlideTimers.end() || it->second.killed) {
         return false;
+    }
+
+    if (it->second.inFrame) {
+        // SetWindowPos in SlideNextFrame sent the message that kills the
+        // slide: the frame still uses the object, so OnSlideFrame erases it.
+        it->second.Kill();
+        return true;
     }
 
     g_winSlideTimers.erase(it);
     return true;
 }
+
+void OnSlideFrame(HWND hWnd);
 
 void CALLBACK WindowSlideTimerProc(HWND hWnd, UINT uMsg, UINT_PTR idTimer, DWORD dwTime)
 {
@@ -1016,13 +1067,9 @@ void CALLBACK WindowSlideTimerProc(HWND hWnd, UINT uMsg, UINT_PTR idTimer, DWORD
         return;
     }
 
-    HWND hTargetWnd = it->first;
-    auto& timer = it->second;
-
-    if (!timer.SlideNextFrame(hTargetWnd)) {
-        g_winSlideTimers.erase(it);
-        UnsubclassWindow(hTargetWnd);
-    }
+    // Same path as a pump frame: re-entrancy guard, deferred kill, and a
+    // fresh lookup after SlideNextFrame instead of a possibly stale iterator.
+    OnSlideFrame(it->first);
 }
 
 // A frame posted by the pump thread, handled on the window's own thread.
@@ -1034,6 +1081,9 @@ void OnSlideFrame(HWND hWnd)
     }
 
     auto& timer = it->second;
+    if (timer.killed) {
+        return;
+    }
     if (timer.inFrame) {
         // A nested message loop inside the move delivered the next frame
         // while this one is still running: skip it, the pump re-posts.
@@ -1049,7 +1099,7 @@ void OnSlideFrame(HWND hWnd)
         return;
     }
     it->second.inFrame = false;
-    if (!keepSliding) {
+    if (!keepSliding || it->second.killed || it->second.FramePumpExited()) {
         g_winSlideTimers.erase(it);
         UnsubclassWindow(hWnd);
         return;
@@ -1449,8 +1499,18 @@ void Wh_ModUninit()
         g_subclassedWindows.clear();
     }
 
+    // A plain SendMessage waits forever for a busy or hung window thread, and
+    // the unload hung with it. A window that does not answer in time removes
+    // its subclass when its thread pumps again; until then SubclassWndProc is
+    // still installed, so this DLL must stay mapped.
+    bool pinModule = false;
     for (HWND hWnd : subclassedWindows) {
-        SendMessage(hWnd, g_unsubclassRegisteredMessage, 0, 0);
+        if (!SendMessageTimeout(hWnd, g_unsubclassRegisteredMessage, 0, 0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, nullptr) &&
+            IsWindow(hWnd)) {
+            PostMessage(hWnd, g_unsubclassRegisteredMessage, 0, 0);
+            pinModule = true;
+        }
     }
 
     {
@@ -1463,12 +1523,27 @@ void Wh_ModUninit()
         g_allCallWndProcHooks.clear();
     }
 
-    while (g_hookRefCount > 0) {
+    // A thread stays inside a hook for as long as its window procedure runs
+    // (a modal loop, a hung window). Wait a while, then keep this DLL mapped
+    // instead of hanging the unload: the thread returns into loaded code.
+    for (int i = 0; i < 10 && g_hookRefCount > 0; i++) {
         Sleep(200);
+    }
+    if (g_hookRefCount > 0) {
+        pinModule = true;
+    }
+
+    if (pinModule) {
+        HMODULE self = nullptr;
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(&SubclassWndProc), &self);
+        Wh_Log(L"A window thread did not respond, the mod DLL stays loaded");
     }
 
     // Frame pump threads see g_uninitializing within one composition wait
-    // (at most 50 ms). Each also holds a reference to this DLL until it exits.
+    // (at most 50 ms; at most 150 ms while the window thread is stalled).
+    // Each also holds a reference to this DLL until it exits.
     for (int i = 0; i < 100 && g_slideFramePumpThreads > 0; i++) {
         Sleep(10);
     }

@@ -72,7 +72,39 @@ $subclass = Get-BraceBlock $src $src.IndexOf('LRESULT CALLBACK SlideTaskbarSubcl
 Assert-True ($subclass -match 'WM_WINDOWPOSCHANGING' -and $subclass -match 'g_slideSelfMove == hWnd' -and $subclass -match 'DefSubclassProc') 'instant-show: the animation''s own moves keep their position against Explorer''s clamp'
 Assert-True ($onFrame -match 'ScopedSlideSelfMove' -and $start -match 'EnsureSlideSubclass\(') 'instant-show: frames move the taskbar under the self-move guard, and only a subclassed taskbar animates asynchronously'
 Assert-True ($hook -match 'DoCustomAnimation\(') 'instant-show: the synchronous animation stays as the fallback'
-Assert-True ($src -match '@version\s+2\.2-fork\.4') 'instant-show: version is fork.4'
+Assert-True ($src -match '@version\s+2\.2-fork\.5') 'instant-show: version is fork.5'
+
+# fork.5: no composition waits on the taskbar thread around an asynchronous slide
+# (3 DwmFlush before every show and 3 after every hide, ~50 ms in total at 60 Hz),
+# and the pipeline heals itself.
+$begin = Get-BraceBlock $src $src.IndexOf('LONG_PTR BeginCustomAnimation(')
+Assert-True ($begin -match 'preparedExStyle' -and $begin -match 'if \(waitForComposition\) FlushComposition\(\);') 'instant-show: BeginCustomAnimation can take a prepared window and skip its flush'
+Assert-True ($start -match 'BeginCustomAnimation\([^;]*preparedExStyle, false\)') 'instant-show: the asynchronous start never waits for composition (the pump does)'
+Assert-True ($hook -match 'prepared \? &exStyle : nullptr') 'instant-show: a fade show stays layered at alpha 0 after the setup instead of a layered round trip'
+$showAt = $hook.IndexOf('if (show) {')
+$showBlock = Get-BraceBlock $hook $showAt
+$fadeShow = $showBlock.Substring(0, $showBlock.IndexOf('const bool prepared'))
+Assert-True ($showAt -ge 0 -and ([regex]::Matches($fadeShow, 'FlushComposition\(\)')).Count -eq 1) 'instant-show: one flush before the original hides its jump, no other before the animation starts'
+$endAt = $src.IndexOf('void EndCustomAnimation(')
+$end = Get-BraceBlock $src $endAt
+$endUnguarded = $end.Replace('if (waitForComposition) FlushComposition();', '')
+Assert-True ($end -ne '' -and $endUnguarded -notmatch 'FlushComposition') 'instant-show: every flush in EndCustomAnimation can be skipped'
+Assert-True ($finish -match 'EndCustomAnimation\([^;]*originalExStyle, false\)') 'instant-show: finishing an asynchronous slide does not wait for composition'
+Assert-True ($onFrame -match 'endFrameApplied = true' -and $onFrame -match 'AnimationUsesFade') 'instant-show: a fade finishes one frame after its end frame, once the pump saw it composed'
+Assert-True ($frame.IndexOf('SetLayeredWindowAttributes(hWnd') -lt $frame.IndexOf('SetWindowPos(hWnd')) 'instant-show: a frame writes its alpha before the move that can re-enter the hook'
+# Watchdog: a lost frame message cannot stop the animations for good
+Assert-True ($pump -match 'kSlideFrameWatchdogSeconds' -and $pump -match 'g_slideFramePending = false') 'instant-show: the pump posts again when a frame was not handled in time'
+$same = Get-BraceBlock $src $src.IndexOf('bool IsSameSlideRunning(')
+Assert-True ($same -match 'kSlideOverdueSeconds' -and $same -match 'durationSeconds') 'instant-show: an overdue slide is replaced, not trusted'
+# A newer slide that re-entered the setup wins over the older outer one
+Assert-True ($start -match 'IsSlideSuperseded\(hWnd, request\)' -and $start.IndexOf('IsSlideSuperseded') -lt $start.IndexOf('g_slides[hWnd] =')) 'instant-show: StartSlideAsync does not overwrite a newer slide for the same taskbar'
+Assert-True ($hook -match 'NextSlideRequest\(hWnd\)' -and $hook -match 'IsSlideSuperseded\(hWnd, request\)') 'instant-show: the show setup stops when a newer slide for the same taskbar re-entered it'
+# Unload while the taskbar thread does not answer
+$stop = Get-BraceBlock $src $src.IndexOf('void StopSlideAnimations(')
+Assert-True ($stop -match 'g_slideSnapshot' -and $stop -match 'SWP_ASYNCWINDOWPOS' -and $stop -notmatch 'GWL_EXSTYLE') 'instant-show: abandoned slides are put at their end positions without waiting for the busy taskbar thread'
+Assert-True ($start -match 'PublishSlideSnapshot\(\)' -and $onFrame -match 'PublishSlideSnapshot\(\)') 'instant-show: the unload snapshot follows g_slides'
+# fork.3 detection is kept: measured ~10 us per call (EnumDisplayMonitors + EnumDisplaySettings), not a lag source
+Assert-True ($hook.IndexOf('DisplayChangedSinceLastSlide()') -ge 0) 'instant-show: every slide still checks the display signature'
 
 # DRR boost taken before the setup flushes, not inside the animation
 $firstFlush = $hook.IndexOf('FlushComposition()')
@@ -90,3 +122,11 @@ Assert-True ($guard -match 'QUNS_RUNNING_D3D_FULL_SCREEN' -and $guard -match 'QU
 # Docs
 $hideLogic = [IO.File]::ReadAllText((Join-Path $dir 'HIDE-LOGIC.md'))
 Assert-True ($hideLogic -match 'taskbar-auto-hide-when-maximized-fg' -and $hideLogic -match '`mode=intersected` \+ `foregroundWindowOnly=1`') 'instant-show: HIDE-LOGIC recommends the -fg fork with intersected + foreground-only'
+# Review fixes (fork.5): fade-only hide moves off-screen at alpha 0 before WS_EX_LAYERED comes off;
+# a newer re-entrant slide is not moved back nor left layered; unload timeout does not wait on the busy thread.
+$fadeHide = [regex]::Match($end, '(?s)if \(!show\) \{.*?\r?\n        \}').Value
+Assert-True ($fadeHide -match 'SetWindowPos\(hWnd' -and $fadeHide -notmatch 'if \(waitForComposition\) \{') 'instant-show: fade-only hide is moved to its end position even without waiting for composition'
+Assert-True ($showBlock.IndexOf('IsSlideSuperseded') -lt $showBlock.IndexOf('Move back to hidden start position')) 'instant-show: a newer slide is detected before the move back to the start position'
+Assert-True ($src -match 'g_slides\[hWnd\]\.originalExStyle = ') 'instant-show: a superseded setup hands its pre-setup style to the newer slide'
+$stop = Get-BraceBlock $src $src.IndexOf('void StopSlideAnimations(')
+Assert-True ($stop -match 'GET_MODULE_HANDLE_EX_FLAG_PIN' -and $stop -match 'if \(!subclassesLeft\) RemoveSlideSubclasses\(\)') 'instant-show: unload timeout pins the DLL instead of waiting to remove subclasses'

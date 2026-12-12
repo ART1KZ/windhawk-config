@@ -58,3 +58,20 @@ $explorerFg = [regex]::Match($wa, '(?s)static void StartAltTabSessionPoll\(\) \{
 Assert-True ($explorerFg -match 'AcquireAltTabSessionBoost\(\)') 'alt-tab: boosted refresh for the whole Alt+Tab session (switcher UI too)'
 $poll = [regex]::Match($wa, '(?s)DWORD WINAPI AltTabSessionPollThread\(LPVOID lpParam\) \{.*?\n\}').Value
 Assert-True ($poll -match 'ReleaseAltTabSessionBoost\(\)') 'alt-tab: session boost released when Alt is released'
+# --- fork.6: Explorer's taskbar thread is not held by minimize/genie setup ---
+$uiaLookup = [regex]::Match($wa, '(?s)POINT GetTaskbarButtonPositionAsync\(.*?\n\}').Value
+Assert-True ($uiaLookup -ne '') 'taskbar thread: GetTaskbarButtonPositionAsync found'
+Assert-True ($uiaLookup -match '\(hasLearnedFallback \|\| onTaskbarThread\)\s*\?\s*0' -and $uiaLookup -match 'GetWindowThreadProcessId\(hTrayForWait, nullptr\) ==\s*GetCurrentThreadId\(\)') 'taskbar thread: the taskbar thread never waits for the UIA dock lookup (it serves it); other Explorer windows still may'
+$uiaWorker = [regex]::Match($wa, '(?s)DWORD WINAPI UiaWorkerThread\(LPVOID lpParam\) \{.*?\n\}').Value
+Assert-True ($uiaWorker -match 'FindAllBuildCache\(' -and $uiaWorker -match 'AddProperty\(UIA_NamePropertyId\)' -and $uiaWorker -match 'AddProperty\(UIA_BoundingRectanglePropertyId\)') 'taskbar thread: UIA dock lookup fetches names and rectangles in one round trip'
+Assert-True ($uiaWorker -match 'get_CachedName\(' -and $uiaWorker -match 'get_CachedBoundingRectangle\(') 'taskbar thread: UIA dock lookup reads cached properties'
+Assert-True ($uiaWorker -match 'FindAll\(TreeScope_Descendants') 'taskbar thread: UIA dock lookup falls back to FindAll without a cache'
+Assert-True ($wa -match 'constexpr DWORD ShellCallerFirstFrameWaitMs = 100;') 'taskbar thread: first-frame wait cap for Explorer-issued minimizes'
+$startAnim = [regex]::Match($wa, '(?s)bool StartAnimation\(HWND hWnd, BOOL rising.*?\n\}').Value
+Assert-True ($startAnim -match '(?s)!onTargetThread &&\s*IsShellExplorerProcess\(\) &&\s*!IsClassicShowDesktopOperation\(\) &&\s*firstFrameWaitMs > AnimConstants::ShellCallerFirstFrameWaitMs') 'taskbar thread: Explorer-issued minimize waits at most ShellCallerFirstFrameWaitMs (Show Desktop unchanged)'
+
+# --- fork.6: Alt+Tab ghost behaves like the minimize ghost ---
+Assert-True ($switchThread -match 'WS_EX_NOREDIRECTIONBITMAP \|\s*WS_EX_TRANSPARENT') 'alt-tab: switch ghost is click-through'
+Assert-True ($switchThread -match 'SetPropW\(hGhost, L"NonRudeHWND"') 'alt-tab: switch ghost is not a fullscreen (rude) window for the shell'
+Assert-True ($switchThread -match '(?s)FindTaskbarForMonitor\(.*?SetWindowPos_Original\(\s*hGhost, hTray,.*?ShowWindow_Original\(hGhost, SW_SHOWNOACTIVATE\)') 'alt-tab: switch ghost is shown below the taskbar, with a plain show as fallback'
+Assert-True ($wa -match 'GetWindowLongW\(hTray, GWL_EXSTYLE\) & WS_EX_TOPMOST') 'switch ghost: inserted below the taskbar only while the taskbar is topmost'

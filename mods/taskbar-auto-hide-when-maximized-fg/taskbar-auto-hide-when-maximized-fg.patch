@@ -1,5 +1,5 @@
 diff --git a/upstream.wh.cpp b/taskbar-auto-hide-when-maximized-fg.wh.cpp
-index 72eded8..223f059 100644
+index 72eded8..48e5ca6 100644
 --- a/upstream.wh.cpp
 +++ b/taskbar-auto-hide-when-maximized-fg.wh.cpp
 @@ -1,8 +1,8 @@
@@ -10,11 +10,68 @@ index 72eded8..223f059 100644
 +// @name            Taskbar auto-hide when maximized (fork)
  // @description     Makes the taskbar auto-hide only when a window is maximized or intersects the taskbar
 -// @version         1.2.6
-+// @version         1.2.6-fork.1
++// @version         1.2.6-fork.2
  // @author          m417z
  // @github          https://github.com/m417z
  // @twitter         https://twitter.com/m417z
-@@ -564,6 +564,37 @@ bool CanHideTaskbarForWindow(HWND hWnd,
+@@ -142,6 +142,15 @@ enum {
+     kTrayUITimerUnhide = 3,
+ };
+ 
++// Fork: while a taskbar is kept shown in foreground-only mode, its state is
++// re-checked this often, so a lost window event can't leave it up for good.
++// The id is far from Explorer's own small timer ids.
++constexpr UINT_PTR kForkRecheckKeptShownTimer = 0x57484B53;
++constexpr UINT kForkRecheckKeptShownIntervalMs = 1000;
++
++// Fork: set in Wh_ModBeforeUninit, so the taskbars are released, not pinned.
++std::atomic<bool> g_unloading;
++
+ #if __cplusplus < 202302L
+ // Missing in older MinGW headers.
+ DECLARE_HANDLE(CO_MTA_USAGE_COOKIE);
+@@ -173,6 +182,23 @@ bool IsWindowCloaked(HWND hwnd) {
+            isCloaked;
+ }
+ 
++#ifndef DWM_CLOAKED_APP
++#define DWM_CLOAKED_APP 0x00000001
++#endif
++
++// Fork: the DWMWA_CLOAKED value (0 if not cloaked). DWM_CLOAKED_APP alone is a
++// cloak the app (or an animation mod such as windows-animations-drr) set with
++// DWMWA_CLOAK for a moment; shell cloaks (other virtual desktop) and inherited
++// cloaks have other bits.
++DWORD GetWindowCloakedValue(HWND hwnd) {
++    DWORD cloaked = 0;
++    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked,
++                                     sizeof(cloaked)))) {
++        return 0;
++    }
++    return cloaked;
++}
++
+ enum class MultitaskingViewType {
+     None,
+     WinTab,
+@@ -497,8 +523,14 @@ bool IsWindowExcluded(HWND hWnd) {
+ bool CanHideTaskbarForWindow(HWND hWnd,
+                              HMONITOR monitor,
+                              const MONITORINFO* monitorInfo,
+-                             const RECT* taskbarRect) {
+-    if (!IsWindowVisible(hWnd) || IsWindowCloaked(hWnd) || IsIconic(hWnd) ||
++                             const RECT* taskbarRect,
++                             bool ignoreAppCloak = false) {
++    // Fork: with ignoreAppCloak (the foreground window), a short app cloak
++    // (e.g. a window-switch animation) doesn't count; judge by geometry.
++    bool isCloaked = ignoreAppCloak
++                         ? (GetWindowCloakedValue(hWnd) & ~DWM_CLOAKED_APP) != 0
++                         : IsWindowCloaked(hWnd);
++    if (!IsWindowVisible(hWnd) || isCloaked || IsIconic(hWnd) ||
+         (GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE)) {
+         return false;
+     }
+@@ -564,6 +596,85 @@ bool CanHideTaskbarForWindow(HWND hWnd,
      return false;
  }
  
@@ -39,8 +96,10 @@ index 72eded8..223f059 100644
 +    // Explorer-hosted XAML popups (Alt+Tab host, snap layouts) and the tray
 +    // overflow; top-level CoreWindows are shell experiences such as Start,
 +    // Search and the notification center/calendar (UWP apps are hosted in
-+    // ApplicationFrameWindow, so they don't match).
++    // ApplicationFrameWindow, so they don't match). ForegroundStaging is the
++    // invisible window Explorer activates between Alt+Tab steps.
 +    return _wcsicmp(className, L"XamlExplorerHostIslandWindow") == 0 ||
++           _wcsicmp(className, L"ForegroundStaging") == 0 ||
 +           _wcsicmp(className, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
 +           _wcsicmp(className, L"NotifyIconOverflowWindow") == 0 ||
 +           _wcsicmp(className, L"Windows.UI.Core.CoreWindow") == 0;
@@ -49,28 +108,218 @@ index 72eded8..223f059 100644
 +// The last visible foreground window that was not shell UI.
 +std::atomic<HWND> g_lastWorkForegroundWnd;
 +
++// Fork: whether a foreground window is a window the user works in. Without a
++// window (NULL), an invisible one (a tray app's menu owner, a hidden helper),
++// a WS_EX_NOACTIVATE one or one cloaked by the shell (another virtual desktop)
++// the user still sees and works in the previous window, so that one decides.
++// An app cloak alone is a short animation of a real window, so it counts.
++bool IsWorkForegroundWindow(HWND hWnd) {
++    return hWnd && !IsShellTransientWindow(hWnd) && IsWindowVisible(hWnd) &&
++           !(GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE) &&
++           (GetWindowCloakedValue(hWnd) & ~DWM_CLOAKED_APP) == 0;
++}
++
++// Fork: whether the thread of a window shows a popup menu (e.g. the menu of a
++// tray icon, owned by an invisible window).
++bool IsWindowThreadInMenuMode(HWND hWnd) {
++    GUITHREADINFO gti{
++        .cbSize = sizeof(GUITHREADINFO),
++    };
++    DWORD threadId = GetWindowThreadProcessId(hWnd, nullptr);
++    if (!threadId) {
++        return false;
++    }
++    if (GetGUIThreadInfo(threadId, &gti) &&
++        (gti.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE))) {
++        return true;
++    }
++    // Menus that are not standard Windows menus (Qt, WPF, custom popups) don't
++    // set the menu mode flags: look for a visible top-level popup of the same
++    // thread (topmost or tool window, as such menus are).
++    bool found = false;
++    EnumThreadWindows(
++        threadId,
++        [](HWND hPopupWnd, LPARAM lParam) -> BOOL {
++            LONG style = GetWindowLong(hPopupWnd, GWL_STYLE);
++            LONG exStyle = GetWindowLong(hPopupWnd, GWL_EXSTYLE);
++            if ((style & WS_POPUP) && !(style & WS_CHILD) &&
++                (exStyle & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW)) &&
++                IsWindowVisible(hPopupWnd) && !IsWindowCloaked(hPopupWnd)) {
++                *reinterpret_cast<bool*>(lParam) = true;
++                return FALSE;
++            }
++            return TRUE;
++        },
++        reinterpret_cast<LPARAM>(&found));
++    return found;
++}
++
  bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
      if (g_settings.primaryMonitorOnly &&
          monitor != MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY)) {
-@@ -589,6 +620,21 @@ bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
+@@ -589,9 +700,32 @@ bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
  
      if (g_settings.foregroundWindowOnly) {
          HWND hForegroundWnd = GetForegroundWindow();
-+        if (hForegroundWnd && IsShellTransientWindow(hForegroundWnd)) {
-+            // Fork: shell UI in front (Alt+Tab, the taskbar, Start, Search):
-+            // decide by the work window the user was in, if it is still on
-+            // screen. Minimized or gone (e.g. minimized via its taskbar
-+            // button) means no window, so the taskbar is shown.
++        if (!IsWorkForegroundWindow(hForegroundWnd)) {
++            // Fork: shell UI in front (Alt+Tab, the taskbar, Start, Search),
++            // no foreground window, or an invisible/no-activate helper window
++            // (e.g. a tray app's menu owner): decide by the work window the
++            // user was in, if it is still on screen. Minimized or gone (e.g.
++            // minimized via its taskbar button) means no window, so the
++            // taskbar is shown.
++            if (hForegroundWnd && !IsShellTransientWindow(hForegroundWnd) &&
++                IsWindowThreadInMenuMode(hForegroundWnd)) {
++                // A tray icon's menu is open: keep the taskbar under it.
++                return true;
++            }
 +            HWND hLastWnd = g_lastWorkForegroundWnd;
 +            hForegroundWnd = (hLastWnd && IsWindow(hLastWnd) &&
 +                              IsWindowVisible(hLastWnd) && !IsIconic(hLastWnd))
 +                                 ? hLastWnd
 +                                 : nullptr;
-+        } else if (hForegroundWnd && IsWindowVisible(hForegroundWnd)) {
-+            // Invisible helper windows (e.g. a tray app's menu owner) are not
-+            // remembered, so the window behind them keeps deciding.
++        } else {
 +            g_lastWorkForegroundWnd = hForegroundWnd;
 +        }
++        // An app cloak (window-switch animation) is ignored here: the window
++        // is being shown, so it is judged by where it is.
          return !hForegroundWnd ||
                 !CanHideTaskbarForWindow(hForegroundWnd, monitor, &monitorInfo,
-                                         &taskbarRect);
+-                                        &taskbarRect);
++                                        &taskbarRect,
++                                        /*ignoreAppCloak=*/true);
+     }
+ 
+     bool canHideTaskbar = false;
+@@ -756,6 +890,17 @@ void UpdateViewCoordinatorIsExpanded(HWND hWnd) {
+     }
+ }
+ 
++// Fork: arm the re-check timer while the taskbar is kept shown in
++// foreground-only mode, stop it otherwise. Runs on the taskbar thread.
++void UpdateKeptShownRecheckTimer(HWND hWnd, bool keptShown) {
++    if (keptShown && g_settings.foregroundWindowOnly && !g_unloading) {
++        SetTimer(hWnd, kForkRecheckKeptShownTimer,
++                 kForkRecheckKeptShownIntervalMs, nullptr);
++    } else {
++        KillTimer(hWnd, kForkRecheckKeptShownTimer);
++    }
++}
++
+ void* TrayUI_vftable_IInspectable;
+ void* TrayUI_vftable_ITrayComponentHost;
+ void* CSecondaryTray_vftable_ISecondaryTray;
+@@ -856,6 +1001,11 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
+         } else {
+             SetRectEmpty(rect);
+         }
++    } else if (Msg == WM_TIMER && wParam == kForkRecheckKeptShownTimer) {
++        // Fork: re-check a taskbar kept shown (re-armed if still kept).
++        KillTimer(hWnd, kForkRecheckKeptShownTimer);
++        PostMessage(hWnd, g_updateTaskbarStateRegisteredMsg, FALSE, 0);
++        return 0;
+     } else if (Msg == g_updateTaskbarStateRegisteredMsg) {
+         if (!g_wasAutoHideProcessed) {
+             g_wasAutoHideProcessed = true;
+@@ -869,7 +1019,8 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
+         }
+ 
+         HMONITOR monitor = TrayUI_GetStuckMonitor_Original(pThis);
+-        bool keepShown = ShouldKeepTaskbarShown(hWnd, monitor);
++        // Fork: when unloading, release the taskbar instead of pinning it.
++        bool keepShown = !g_unloading && ShouldKeepTaskbarShown(hWnd, monitor);
+ 
+         void* pTrayUI_IInspectable =
+             QueryViaVtableBackwards(pThis, TrayUI_vftable_IInspectable);
+@@ -896,6 +1047,8 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
+             }
+         }
+ 
++        UpdateKeptShownRecheckTimer(hWnd, keepShown);
++
+         if (wParam) {
+             RemoveProp(hWnd, kUpdateTaskbarStatePendingTickCount);
+         }
+@@ -922,6 +1075,11 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
+         Wh_Log(L"WM_NCDESTROY: %08X", (DWORD)(ULONG_PTR)hWnd);
+         g_taskbarsKeptShown.erase(pThis);
+         g_taskbarToViewCoordinator.erase(hWnd);
++    } else if (Msg == WM_TIMER && wParam == kForkRecheckKeptShownTimer) {
++        // Fork: re-check a taskbar kept shown (re-armed if still kept).
++        KillTimer(hWnd, kForkRecheckKeptShownTimer);
++        PostMessage(hWnd, g_updateTaskbarStateRegisteredMsg, FALSE, 0);
++        return 0;
+     } else if (Msg == g_updateTaskbarStateRegisteredMsg) {
+         void* pCSecondaryTray_ISecondaryTray =
+             QueryViaVtable(pThis, CSecondaryTray_vftable_ISecondaryTray);
+@@ -929,7 +1087,8 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
+         HMONITOR monitor =
+             CSecondaryTray_GetMonitor_Original(pCSecondaryTray_ISecondaryTray);
+ 
+-        bool keepShown = ShouldKeepTaskbarShown(hWnd, monitor);
++        // Fork: when unloading, release the taskbar instead of pinning it.
++        bool keepShown = !g_unloading && ShouldKeepTaskbarShown(hWnd, monitor);
+ 
+         bool keptShown = g_taskbarsKeptShown.contains(pThis);
+ 
+@@ -951,6 +1110,8 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
+             }
+         }
+ 
++        UpdateKeptShownRecheckTimer(hWnd, keepShown);
++
+         if (wParam) {
+             RemoveProp(hWnd, kUpdateTaskbarStatePendingTickCount);
+         }
+@@ -1074,6 +1235,10 @@ void CALLBACK WinEventProc(HWINEVENTHOOK hWinEventHook,
+ }
+ 
+ DWORD WINAPI WinEventHookThread(LPVOID lpThreadParameter) {
++    // Fork: the timer belongs to this thread; a stale id from a previous
++    // thread would block every new evaluation (see the end of this function).
++    g_pendingEventsTimer = 0;
++
+     HWINEVENTHOOK winObjectEventHook1 =
+         SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, nullptr,
+                         WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+@@ -1122,6 +1287,13 @@ DWORD WINAPI WinEventHookThread(LPVOID lpThreadParameter) {
+         DispatchMessage(&msg);
+     }
+ 
++    // Fork: the pending timer dies with this thread. Reset its id, otherwise
++    // the next hook thread (after a settings change) skips every event.
++    if (g_pendingEventsTimer) {
++        KillTimer(nullptr, g_pendingEventsTimer);
++        g_pendingEventsTimer = 0;
++    }
++
+     if (winObjectEventHook1) {
+         UnhookWinEvent(winObjectEventHook1);
+     }
+@@ -1609,6 +1781,26 @@ void Wh_ModAfterInit() {
+     }
+ }
+ 
++// Fork: release taskbars kept shown while the hooks still work. After unload
++// nothing would re-arm their hide timer, so they would stay up.
++void Wh_ModBeforeUninit() {
++    Wh_Log(L">");
++
++    g_unloading = true;
++
++    std::unordered_set<HWND> secondaryTaskbarWindows;
++    HWND hWnd = FindTaskbarWindows(&secondaryTaskbarWindows);
++    if (hWnd) {
++        secondaryTaskbarWindows.insert(hWnd);
++    }
++
++    for (HWND hTaskbarWnd : secondaryTaskbarWindows) {
++        DWORD_PTR result;
++        SendMessageTimeout(hTaskbarWnd, g_updateTaskbarStateRegisteredMsg,
++                           FALSE, 0, SMTO_ABORTIFHUNG, 500, &result);
++    }
++}
++
+ void Wh_ModUninit() {
+     Wh_Log(L">");
+ 

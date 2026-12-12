@@ -20,5 +20,44 @@ $fgAt = $keep.IndexOf('if (g_settings.foregroundWindowOnly)')
 Assert-True ($multitaskingAt -ge 0 -and $multitaskingAt -lt $fgAt) 'autohide: the Win+Tab "always show" rule is checked before the foreground-only branch'
 Assert-True ($src -notmatch 'keepShown = keptShown;') 'autohide: no call-site override of upstream decisions (Win+Tab, mode=never)'
 
+# fork.2: a foreground that is not a work window (NULL, invisible, WS_EX_NOACTIVATE, shell-cloaked,
+# ForegroundStaging, shell UI) never decides "keep shown" by itself: the last work window decides.
+Assert-True ($transient -match 'ForegroundStaging') 'autohide: the invisible Alt+Tab staging window is shell UI'
+$work = [regex]::Match($src, '(?s)bool IsWorkForegroundWindow\(HWND hWnd\) \{.*?\n\}').Value
+Assert-True ($work -ne '') 'autohide: IsWorkForegroundWindow defined'
+Assert-True ($work -match 'return hWnd &&') 'autohide: a NULL foreground is not a work window'
+Assert-True ($work -match '!IsShellTransientWindow\(hWnd\)') 'autohide: shell UI is not a work window'
+Assert-True ($work -match 'IsWindowVisible\(hWnd\)') 'autohide: an invisible foreground (tray menu owner, helper) is not a work window'
+Assert-True ($work -match 'WS_EX_NOACTIVATE') 'autohide: a no-activate foreground is not a work window'
+Assert-True ($work -match 'GetWindowCloakedValue\(hWnd\) & ~DWM_CLOAKED_APP\) == 0') 'autohide: only an app cloak (switch animation) keeps a window a work window'
+Assert-True ($fgBranch -match 'if \(!IsWorkForegroundWindow\(hForegroundWnd\)\) \{') 'autohide: every non-work foreground goes to the last-work-window fallback'
+Assert-True ($fgBranch -match '(?s)\} else \{\s*g_lastWorkForegroundWnd = hForegroundWnd;\s*\}') 'autohide: only a work window is remembered as the last work window'
+Assert-True (([regex]::Matches($fgBranch, 'g_lastWorkForegroundWnd = ')).Count -eq 1) 'autohide: no other path overwrites the last work window'
+Assert-True ($fgBranch -match 'IsWindowThreadInMenuMode\(hForegroundWnd\)') 'autohide: an open tray-icon menu keeps the taskbar under it'
+Assert-True ($fgBranch -match '/\*ignoreAppCloak=\*/true') 'autohide: the foreground window is judged by geometry while app-cloaked'
+$canHide = [regex]::Match($src, '(?s)bool CanHideTaskbarForWindow\(.*?\n\}').Value
+Assert-True ($canHide -match 'bool ignoreAppCloak = false' -and $canHide -match 'IsWindowCloaked\(hWnd\)') 'autohide: CanHideTaskbarForWindow keeps the full cloak check by default'
+Assert-True ($keep -match 'CanHideTaskbarForWindow\(hWnd, monitor, &monitorInfo, &taskbarRect\);') 'autohide: non-foreground mode keeps the full cloak check (other virtual desktops)'
+
+# fork.2: a kept-shown taskbar is re-checked periodically in foreground-only mode.
+$recheck = [regex]::Match($src, '(?s)void UpdateKeptShownRecheckTimer\(HWND hWnd, bool keptShown\) \{.*?\n\}').Value
+Assert-True ($recheck -match 'g_settings\.foregroundWindowOnly' -and $recheck -match 'SetTimer\(hWnd, kForkRecheckKeptShownTimer' -and $recheck -match 'KillTimer\(hWnd, kForkRecheckKeptShownTimer\)') 'autohide: re-check timer armed only while kept shown in foreground-only mode'
+Assert-True (([regex]::Matches($src, 'UpdateKeptShownRecheckTimer\(hWnd, keepShown\);')).Count -eq 2) 'autohide: both the primary and secondary taskbars arm/stop the re-check timer'
+Assert-True (([regex]::Matches($src, '(?s)Msg == WM_TIMER && wParam == kForkRecheckKeptShownTimer\) \{\s*//[^\n]*\n\s*KillTimer\(hWnd, kForkRecheckKeptShownTimer\);\s*PostMessage\(hWnd, g_updateTaskbarStateRegisteredMsg, FALSE, 0\);')).Count -eq 2) 'autohide: the re-check timer re-evaluates both taskbar kinds'
+
+# fork.2: restarting the WinEvent thread (settings change) does not leave a stale coalescing timer id.
+$hookThread = [regex]::Match($src, '(?s)DWORD WINAPI WinEventHookThread\(LPVOID lpThreadParameter\) \{.*?\n\}').Value
+$loopEnd = $hookThread.IndexOf('DispatchMessage(&msg);')
+$resetAt = $hookThread.LastIndexOf('g_pendingEventsTimer = 0;')
+Assert-True ($hookThread -match '(?s)^[^\n]*\{\s*//[^\n]*\n\s*//[^\n]*\n\s*g_pendingEventsTimer = 0;') 'autohide: the hook thread starts without a stale pending timer'
+Assert-True ($loopEnd -ge 0 -and $resetAt -gt $loopEnd -and $hookThread -match 'KillTimer\(nullptr, g_pendingEventsTimer\);') 'autohide: the hook thread clears its pending timer on exit'
+
+# fork.2: unloading releases taskbars kept shown while the hooks still work.
+$beforeUninit = [regex]::Match($src, '(?s)void Wh_ModBeforeUninit\(\) \{.*?\n\}').Value
+Assert-True ($beforeUninit -match 'g_unloading = true;' -and $beforeUninit -match 'SendMessageTimeout\(hTaskbarWnd, g_updateTaskbarStateRegisteredMsg' -and $beforeUninit -match 'SMTO_ABORTIFHUNG') 'autohide: Wh_ModBeforeUninit re-evaluates every taskbar in unloading mode'
+Assert-True (([regex]::Matches($src, 'bool keepShown = !g_unloading && ShouldKeepTaskbarShown\(hWnd, monitor\);')).Count -eq 2) 'autohide: in unloading mode both taskbar kinds are released'
+
 . "$RepoRoot\scripts\Windhawk.Common.ps1"
 Assert-True ((Get-ForkOrigins)['taskbar-auto-hide-when-maximized-fg'] -eq 'taskbar-auto-hide-when-maximized') 'autohide: fork registered with install-fork.ps1'
+# Review fix: tray menus that are not standard Windows menus (Qt, WPF) keep the taskbar shown too
+Assert-True ($src -match '(?s)bool IsWindowThreadInMenuMode\(.*?EnumThreadWindows\(.*?WS_POPUP') 'auto-hide-fg: a visible popup of the invisible foreground''s thread counts as an open menu'

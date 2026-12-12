@@ -1,5 +1,5 @@
 diff --git a/upstream.wh.cpp b/taskbar-autohide-instant-show-timing.wh.cpp
-index e0aac71..6b5f65d 100644
+index e0aac71..38e388e 100644
 --- a/upstream.wh.cpp
 +++ b/taskbar-autohide-instant-show-timing.wh.cpp
 @@ -1,14 +1,14 @@
@@ -10,7 +10,7 @@ index e0aac71..6b5f65d 100644
 +// @name            Taskbar Auto-Hide Instant Show (fork)
  // @description     Removes the delay before the taskbar appears with custom animation types (none, slide, elastic, bounce, fade, slide+fade, overshoot)
 -// @version         2.2
-+// @version         2.2-fork.4
++// @version         2.2-fork.5
  // @author          Bo0ii
  // @github          https://github.com/Bo0ii
  // @homepage        https://github.com/Bo0ii/windhawk-mods
@@ -37,7 +37,7 @@ index e0aac71..6b5f65d 100644
  #include <vector>
  
  #ifndef M_PI
-@@ -280,29 +287,148 @@ static int Lerp(int a, int b, double t) {
+@@ -280,39 +287,166 @@ static int Lerp(int a, int b, double t) {
      return a + (int)((b - a) * t);
  }
  
@@ -89,11 +89,14 @@ index e0aac71..6b5f65d 100644
 +        !info.qpcRefreshPeriod || !QueryPerformanceFrequency(&frequency) ||
 +        !frequency.QuadPart) {
 +        return 0.0;
-+    }
+     }
 +    return static_cast<double>(info.qpcRefreshPeriod) /
 +           static_cast<double>(frequency.QuadPart);
 +}
-+
+ 
+-    double frameDuration = 1000.0 / g_settings.frameRate;
+-    int totalFrames = (int)(duration / frameDuration);
+-    if (totalFrames < 1) totalFrames = 1;
 +// While Windows reconfigures the display (a monitor plugged in or out, a
 +// resolution or refresh rate change), DwmFlush blocks for 0.4-2 s per call,
 +// and the taskbar thread with it. A flush that long means no frame of the
@@ -107,7 +110,10 @@ index e0aac71..6b5f65d 100644
 +bool IsCompositionStalled() {
 +    return TimerGetSeconds() < g_compositionStalledUntil.load();
 +}
-+
+ 
+-    bool usePosition = (animType == 1 || animType == 2 || animType == 4 ||
+-                        animType == 5);
+-    bool useFade = (animType == 3 || animType == 4);
 +// Every monitor with its position, resolution and refresh rate.
 +std::wstring GetDisplaySignature() {
 +    std::wstring signature;
@@ -173,48 +179,53 @@ index e0aac71..6b5f65d 100644
 +    const double now = TimerGetSeconds();
 +    if (now - start < kCompositionStallSeconds) {
 +        return true;
-     }
++    }
 +    g_compositionStalledUntil = now + kCompositionStallCooldownSeconds;
 +    Wh_Log(L"Composition stalled for %d ms, the taskbar snaps instead of animating",
 +           static_cast<int>((now - start) * 1000.0));
 +    return false;
 +}
- 
--    double frameDuration = 1000.0 / g_settings.frameRate;
--    int totalFrames = (int)(duration / frameDuration);
--    if (totalFrames < 1) totalFrames = 1;
++
 +bool AnimationUsesPosition(int animType) {
 +    return animType == 1 || animType == 2 || animType == 4 || animType == 5;
 +}
- 
--    bool usePosition = (animType == 1 || animType == 2 || animType == 4 ||
--                        animType == 5);
--    bool useFade = (animType == 3 || animType == 4);
++
 +bool AnimationUsesFade(int animType) {
 +    return animType == 3 || animType == 4;
 +}
 +
 +// Prepares the window for a custom animation. Returns the extended style to
 +// hand to EndCustomAnimation.
++// preparedExStyle: the caller has already made the window layered at alpha 0
++// and passes the style it had before; the style is not touched again.
++// waitForComposition false: the asynchronous animation, whose pump thread
++// waits for a composition before the first frame, so this thread does not.
 +LONG_PTR BeginCustomAnimation(HWND hWnd,
 +                              const RECT* endRect,
 +                              bool show,
-+                              int animType) {
++                              int animType,
++                              const LONG_PTR* preparedExStyle = nullptr,
++                              bool waitForComposition = true) {
 +    const bool usePosition = AnimationUsesPosition(animType);
 +    const bool useFade = AnimationUsesFade(animType);
  
      LONG_PTR originalExStyle = 0;
-     if (useFade) {
-@@ -312,7 +438,7 @@ void DoCustomAnimation(HWND hWnd,
+-    if (useFade) {
++    if (useFade && preparedExStyle) {
++        originalExStyle = *preparedExStyle;
++    } else if (useFade) {
+         originalExStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE);
+         if (!(originalExStyle & WS_EX_LAYERED)) {
+             SetWindowLongPtr(hWnd, GWL_EXSTYLE,
                               originalExStyle | WS_EX_LAYERED);
          }
          SetLayeredWindowAttributes(hWnd, 0, show ? 0 : 255, LWA_ALPHA);
 -        DwmFlush();
-+        FlushComposition();
++        if (waitForComposition) FlushComposition();
      }
  
      if (useFade && !usePosition && show) {
-@@ -322,108 +448,104 @@ void DoCustomAnimation(HWND hWnd,
+@@ -322,108 +456,112 @@ void DoCustomAnimation(HWND hWnd,
                       SWP_NOZORDER | SWP_NOACTIVATE);
      }
  
@@ -280,16 +291,9 @@ index e0aac71..6b5f65d 100644
 -
 -        double posT = t;
 -        double alphaT = t;
-+    if (AnimationUsesPosition(animType)) {
-+        int x = Lerp(startRect->left, endRect->left, posT);
-+        int y = Lerp(startRect->top, endRect->top, posT);
-+        int w = Lerp(startRect->right - startRect->left,
-+                     endRect->right - endRect->left, posT);
-+        int h = Lerp(startRect->bottom - startRect->top,
-+                     endRect->bottom - endRect->top, posT);
-+        SetWindowPos(hWnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-+    }
- 
+-
++    // Alpha before the move: SetWindowPos can re-enter the hook, and a slide
++    // that replaces this one restores the style; no stale alpha may follow.
 +    if (AnimationUsesFade(animType)) {
 +        BYTE alpha;
          if (show) {
@@ -354,8 +358,12 @@ index e0aac71..6b5f65d 100644
 -            if (alpha < 1) alpha = 1;
 -            SetLayeredWindowAttributes(hWnd, 0, alpha, LWA_ALPHA);
 -            DwmFlush();
--        }
--
++            alpha = (BYTE)(255.0 * (1.0 - alphaT));
+         }
++        if (alpha < 1) alpha = 1;
++        SetLayeredWindowAttributes(hWnd, 0, alpha, LWA_ALPHA);
++    }
+ 
 -        if (!useFade) {
 -            double targetTime =
 -                startTime + (double)i * frameDuration / 1000.0;
@@ -364,20 +372,29 @@ index e0aac71..6b5f65d 100644
 -            if (sleepMs > 1.0) {
 -                Sleep_Original((DWORD)(sleepMs + 0.5));
 -            }
-+            alpha = (BYTE)(255.0 * (1.0 - alphaT));
-         }
-+        if (alpha < 1) alpha = 1;
-+        SetLayeredWindowAttributes(hWnd, 0, alpha, LWA_ALPHA);
+-        }
++    if (AnimationUsesPosition(animType)) {
++        int x = Lerp(startRect->left, endRect->left, posT);
++        int y = Lerp(startRect->top, endRect->top, posT);
++        int w = Lerp(startRect->right - startRect->left,
++                     endRect->right - endRect->left, posT);
++        int h = Lerp(startRect->bottom - startRect->top,
++                     endRect->bottom - endRect->top, posT);
++        SetWindowPos(hWnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
      }
 +}
  
 -    if (usePosition) {
 +// Puts the window into its end state after the last frame.
++// waitForComposition false: the asynchronous animation, which calls this one
++// frame after the end frame, once the pump saw it composed; nothing waits on
++// the taskbar thread then.
 +void EndCustomAnimation(HWND hWnd,
 +                        const RECT* endRect,
 +                        bool show,
 +                        int animType,
-+                        LONG_PTR originalExStyle) {
++                        LONG_PTR originalExStyle,
++                        bool waitForComposition = true) {
 +    if (AnimationUsesPosition(animType)) {
          SetWindowPos(hWnd, NULL, endRect->left, endRect->top,
                       endRect->right - endRect->left,
@@ -390,26 +407,28 @@ index e0aac71..6b5f65d 100644
          if (!show) {
              SetLayeredWindowAttributes(hWnd, 0, 0, LWA_ALPHA);
 -            DwmFlush();
-+            FlushComposition();
++            if (waitForComposition) FlushComposition();
++            // Off-screen at alpha 0 before WS_EX_LAYERED comes off below,
++            // otherwise a fade-only hide shows the opaque taskbar for a frame.
              SetWindowPos(hWnd, NULL, endRect->left, endRect->top,
                           endRect->right - endRect->left,
                           endRect->bottom - endRect->top,
                           SWP_NOZORDER | SWP_NOACTIVATE);
 -            DwmFlush();
-+            FlushComposition();
++            if (waitForComposition) FlushComposition();
          }
  
          // Remove WS_EX_LAYERED while window is either:
-@@ -431,7 +553,7 @@ void DoCustomAnimation(HWND hWnd,
+@@ -431,7 +569,7 @@ void DoCustomAnimation(HWND hWnd,
          //   - at full alpha (show) — seamless transition
          if (!(originalExStyle & WS_EX_LAYERED)) {
              SetWindowLongPtr(hWnd, GWL_EXSTYLE, originalExStyle);
 -            DwmFlush();
-+            FlushComposition();
++            if (waitForComposition) FlushComposition();
          }
  
          // Only restore full alpha if window was already layered
-@@ -441,6 +563,95 @@ void DoCustomAnimation(HWND hWnd,
+@@ -441,6 +579,95 @@ void DoCustomAnimation(HWND hWnd,
      }
  }
  
@@ -505,7 +524,7 @@ index e0aac71..6b5f65d 100644
  using TrayUI_SlideWindow_t = void(WINAPI*)(void* pThis,
                                             HWND hWnd,
                                             const RECT* rect,
-@@ -448,13 +659,506 @@ using TrayUI_SlideWindow_t = void(WINAPI*)(void* pThis,
+@@ -448,13 +675,660 @@ using TrayUI_SlideWindow_t = void(WINAPI*)(void* pThis,
                                             bool show,
                                             bool animate);
  TrayUI_SlideWindow_t TrayUI_SlideWindow_Original;
@@ -538,6 +557,8 @@ index e0aac71..6b5f65d 100644
 +    LONG_PTR originalExStyle = 0;
 +    // Explorer armed its unhide timer while the hide was still on screen.
 +    bool rearmUnhideTimer = false;
++    // The end frame of a fade is applied; the next frame finishes it.
++    bool endFrameApplied = false;
 +    // Keeps Dynamic Refresh Rate boosted until the animation ends.
 +    std::unique_ptr<ScopedTaskbarRefreshBoost> boost;
 +};
@@ -545,12 +566,63 @@ index e0aac71..6b5f65d 100644
 +constexpr UINT kSlideFrameMessage = WM_APP + 0x51;
 +constexpr UINT kSlideShutdownMessage = WM_APP + 0x52;
 +
++// A posted frame that was not handled for this long is posted again: a lost
++// frame message would otherwise stop every running animation for good.
++constexpr double kSlideFrameWatchdogSeconds = 0.25;
++// A slide this far past its end never got its last frame: a new request for
++// the same slide replaces it instead of waiting for it.
++constexpr double kSlideOverdueSeconds = 0.5;
++
 +// Running animations by taskbar window. Touched on the taskbar thread only.
 +std::map<HWND, SlideAnimation> g_slides;
++
++// Copy of g_slides for the unloading thread, which may not read g_slides.
++struct SlideSnapshot {
++    HWND hWnd;
++    RECT endRect;
++    int animType;
++};
++std::mutex g_slideSnapshotMutex;
++std::vector<SlideSnapshot> g_slideSnapshot;
++
++// Call on the taskbar thread after g_slides changed.
++void PublishSlideSnapshot() {
++    std::vector<SlideSnapshot> snapshot;
++    for (const auto& [hWnd, anim] : g_slides) {
++        snapshot.push_back({hWnd, anim.endRect, anim.animType});
++    }
++    std::lock_guard<std::mutex> lock(g_slideSnapshotMutex);
++    g_slideSnapshot.swap(snapshot);
++}
++
++// Takes WS_EX_LAYERED off again, or full alpha if the window had it before.
++void RestoreLayeredStyle(HWND hWnd, LONG_PTR originalExStyle) {
++    if (!(originalExStyle & WS_EX_LAYERED)) {
++        SetWindowLongPtr(hWnd, GWL_EXSTYLE, originalExStyle);
++    } else {
++        SetLayeredWindowAttributes(hWnd, 0, 255, LWA_ALPHA);
++    }
++}
++
 +int g_slideLastId = 0;
 +// Every TrayUI_SlideWindow_Hook call; lets a finishing hide see that a newer
 +// slide started while it was restoring the window.
 +int g_slideHookCalls = 0;
++// The same per taskbar window: a slide whose setup re-entered the hook for
++// its own window was superseded by that newer request.
++std::mutex g_slideRequestsMutex;
++std::map<HWND, int> g_slideRequests;
++
++int NextSlideRequest(HWND hWnd) {
++    std::lock_guard<std::mutex> lock(g_slideRequestsMutex);
++    return ++g_slideRequests[hWnd];
++}
++
++bool IsSlideSuperseded(HWND hWnd, int request) {
++    std::lock_guard<std::mutex> lock(g_slideRequestsMutex);
++    auto it = g_slideRequests.find(hWnd);
++    return it != g_slideRequests.end() && it->second != request;
++}
 +
 +std::atomic<HWND> g_slideHost{nullptr};
 +std::atomic<DWORD> g_slideHostThreadId{0};
@@ -604,8 +676,12 @@ index e0aac71..6b5f65d 100644
 +        return result;
 +    }
 +    if (uMsg == WM_NCDESTROY) {
-+        std::lock_guard<std::mutex> lock(g_slideSubclassedMutex);
-+        g_slideSubclassed.erase(hWnd);
++        {
++            std::lock_guard<std::mutex> lock(g_slideSubclassedMutex);
++            g_slideSubclassed.erase(hWnd);
++        }
++        std::lock_guard<std::mutex> lock(g_slideRequestsMutex);
++        g_slideRequests.erase(hWnd);
 +    }
 +    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
 +}
@@ -654,7 +730,7 @@ index e0aac71..6b5f65d 100644
 +    {
 +        ScopedSlideSelfMove selfMove(hWnd);
 +        EndCustomAnimation(hWnd, &anim.endRect, anim.show, anim.animType,
-+                           anim.originalExStyle);
++                           anim.originalExStyle, false);
 +    }
 +    anim.boost.reset();
 +
@@ -681,14 +757,15 @@ index e0aac71..6b5f65d 100644
 +    SlideAnimation anim = std::move(it->second);
 +    g_slides.erase(it);
 +    --g_activeSlides;
++    PublishSlideSnapshot();
 +
 +    if (AnimationUsesFade(anim.animType)) {
-+        if (!(anim.originalExStyle & WS_EX_LAYERED)) {
-+            SetWindowLongPtr(hWnd, GWL_EXSTYLE, anim.originalExStyle);
-+        } else {
-+            SetLayeredWindowAttributes(hWnd, 0, 255, LWA_ALPHA);
-+        }
++        RestoreLayeredStyle(hWnd, anim.originalExStyle);
 +    }
++}
++
++bool HasSlide(HWND hWnd) {
++    return IsSlideHostThread() && g_slides.count(hWnd);
 +}
 +
 +// Explorer can ask for the same slide again while it is still on screen;
@@ -696,8 +773,19 @@ index e0aac71..6b5f65d 100644
 +bool IsSameSlideRunning(HWND hWnd, const RECT* rect, bool show) {
 +    if (!IsSlideHostThread()) return false;
 +    auto it = g_slides.find(hWnd);
-+    return it != g_slides.end() && it->second.show == show &&
-+           EqualRect(&it->second.endRect, rect);
++    if (it == g_slides.end() || it->second.show != show ||
++        !EqualRect(&it->second.endRect, rect)) {
++        return false;
++    }
++    // Long past its end, the slide never got its last frame: replace it, or
++    // every later request for it would be swallowed.
++    if (TimerGetSeconds() > it->second.startTime +
++                                it->second.durationSeconds +
++                                kSlideOverdueSeconds) {
++        Wh_Log(L"A slide is overdue, starting it again");
++        return false;
++    }
++    return true;
 +}
 +
 +// Explorer arms its unhide timer right after SlideWindow returns, and the
@@ -731,6 +819,7 @@ index e0aac71..6b5f65d 100644
 +    }
 +
 +    const double now = TimerGetSeconds();
++    bool changed = false;
 +    for (const auto& [hWnd, id] : running) {
 +        auto it = g_slides.find(hWnd);
 +        if (it == g_slides.end() || it->second.id != id) continue;
@@ -738,6 +827,7 @@ index e0aac71..6b5f65d 100644
 +        if (!IsWindow(hWnd)) {
 +            g_slides.erase(it);
 +            --g_activeSlides;
++            changed = true;
 +            continue;
 +        }
 +
@@ -750,7 +840,7 @@ index e0aac71..6b5f65d 100644
 +
 +        // SetWindowPos can re-enter the hook, which may replace or cancel
 +        // this animation: look it up again afterwards.
-+        {
++        if (!it->second.endFrameApplied) {
 +            ScopedSlideSelfMove selfMove(hWnd);
 +            ApplySlideFrame(hWnd, &startRect, &endRect, it->second.show,
 +                            it->second.animType, t);
@@ -760,11 +850,22 @@ index e0aac71..6b5f65d 100644
 +        it = g_slides.find(hWnd);
 +        if (it == g_slides.end() || it->second.id != id) continue;
 +
++        // A fade ends one frame later: the pump waits for a composition in
++        // between, so the end frame is on screen before WS_EX_LAYERED goes
++        // and EndCustomAnimation has nothing to wait for on this thread.
++        if (!snap && !it->second.endFrameApplied &&
++            AnimationUsesFade(it->second.animType)) {
++            it->second.endFrameApplied = true;
++            continue;
++        }
++
 +        SlideAnimation finished = std::move(it->second);
 +        g_slides.erase(it);
 +        --g_activeSlides;
++        changed = true;
 +        FinishSlide(hWnd, std::move(finished));
 +    }
++    if (changed) PublishSlideSnapshot();
 +}
 +
 +LRESULT CALLBACK SlideHostWndProc(HWND hWnd,
@@ -791,6 +892,7 @@ index e0aac71..6b5f65d 100644
 +        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
 +        TIMER_MODIFY_STATE | SYNCHRONIZE);
 +
++    double lastPostTime = 0.0;
 +    while (!g_slidePumpStop) {
 +        WaitForSingleObject(g_slideWakeEvent, INFINITE);
 +
@@ -808,9 +910,21 @@ index e0aac71..6b5f65d 100644
 +                continue;
 +            }
 +
-+            if (!g_slideFramePending.exchange(true) &&
-+                !PostMessageW(host, kSlideFrameMessage, 0, 0)) {
++            // Watchdog: only OnSlideFrame clears the pending flag, so a frame
++            // message that never reached it would stop every animation.
++            const double postTime = TimerGetSeconds();
++            if (g_slideFramePending &&
++                postTime - lastPostTime > kSlideFrameWatchdogSeconds) {
++                Wh_Log(L"No frame handled for %d ms, posting again",
++                       static_cast<int>((postTime - lastPostTime) * 1000.0));
 +                g_slideFramePending = false;
++            }
++            if (!g_slideFramePending.exchange(true)) {
++                if (PostMessageW(host, kSlideFrameMessage, 0, 0)) {
++                    lastPostTime = postTime;
++                } else {
++                    g_slideFramePending = false;
++                }
 +            }
 +
 +            // Same cap as the synchronous loop: only when frameRate is really
@@ -897,14 +1011,17 @@ index e0aac71..6b5f65d 100644
 +}
 +
 +// Starts the custom animation without waiting for it. Takes the boost only
-+// when it returns true.
++// when it returns true. request: NextSlideRequest of the calling hook.
++// preparedExStyle: see BeginCustomAnimation.
 +bool StartSlideAsync(void* pThis,
 +                     HWND hWnd,
 +                     const RECT* startRect,
 +                     const RECT* endRect,
 +                     HMONITOR monitor,
 +                     bool show,
-+                     std::unique_ptr<ScopedTaskbarRefreshBoost>& boost) {
++                     std::unique_ptr<ScopedTaskbarRefreshBoost>& boost,
++                     int request,
++                     const LONG_PTR* preparedExStyle) {
 +    const int duration =
 +        show ? g_settings.showDuration : g_settings.hideDuration;
 +    if (duration <= 0 || !EnsureSlideHost() || !EnsureSlideSubclass(hWnd)) {
@@ -922,17 +1039,34 @@ index e0aac71..6b5f65d 100644
 +    anim.durationSeconds = duration / 1000.0;
 +    {
 +        ScopedSlideSelfMove selfMove(hWnd);
-+        anim.originalExStyle =
-+            BeginCustomAnimation(hWnd, endRect, show, anim.animType);
++        anim.originalExStyle = BeginCustomAnimation(
++            hWnd, endRect, show, anim.animType, preparedExStyle, false);
 +    }
++
++    // BeginCustomAnimation can re-enter the hook. That newer slide is
++    // Explorer's latest request and owns the taskbar; overwriting it with this
++    // older one could leave the taskbar shown while Explorer thinks it hidden.
++    if (IsSlideSuperseded(hWnd, request)) {
++        if (AnimationUsesFade(anim.animType)) {
++            if (!g_slides.count(hWnd)) {
++                RestoreLayeredStyle(hWnd, anim.originalExStyle);
++            } else {
++                // The newer slide recorded the style with this setup's
++                // WS_EX_LAYERED and would never take it off.
++                g_slides[hWnd].originalExStyle = anim.originalExStyle;
++            }
++        }
++        Wh_Log(L"A newer slide started during the setup, this one is dropped");
++        return true;
++    }
++
 +    anim.startTime = TimerGetSeconds();
 +    anim.boost = std::move(boost);
 +
-+    // BeginCustomAnimation can re-enter the hook; whatever it started is
-+    // replaced by this slide.
 +    if (g_slides.erase(hWnd)) --g_activeSlides;
 +    g_slides[hWnd] = std::move(anim);
 +    ++g_activeSlides;
++    PublishSlideSnapshot();
 +    SetEvent(g_slideWakeEvent);
 +    return true;
 +}
@@ -942,6 +1076,7 @@ index e0aac71..6b5f65d 100644
 +// hooks and their trampolines (the *_Original pointers) are still in place.
 +void StopSlideAnimations() {
 +    g_slideAsyncDisabled = true;
++    bool subclassesLeft = false;
 +
 +    if (const HWND host = g_slideHost.load()) {
 +        DWORD_PTR result = 0;
@@ -956,10 +1091,47 @@ index e0aac71..6b5f65d 100644
 +                              reinterpret_cast<LONG_PTR>(DefWindowProcW));
 +            PostMessageW(host, WM_CLOSE, 0, 0);
 +            g_slideHost = nullptr;
++
++            // Their last frame will never come: put the taskbars at their
++            // end positions at full alpha from here, so a hide in flight does
++            // not stay half-visible. Only calls that do not wait for the busy
++            // thread: an asynchronous move and the layered alpha (a style
++            // change would send it messages).
++            std::vector<SlideSnapshot> abandoned;
++            {
++                std::lock_guard<std::mutex> lock(g_slideSnapshotMutex);
++                abandoned.swap(g_slideSnapshot);
++            }
++            for (const SlideSnapshot& slide : abandoned) {
++                if (!IsWindow(slide.hWnd)) continue;
++                SetWindowPos(slide.hWnd, nullptr, slide.endRect.left,
++                             slide.endRect.top,
++                             slide.endRect.right - slide.endRect.left,
++                             slide.endRect.bottom - slide.endRect.top,
++                             SWP_NOZORDER | SWP_NOACTIVATE |
++                                 SWP_ASYNCWINDOWPOS);
++                if (AnimationUsesFade(slide.animType)) {
++                    SetLayeredWindowAttributes(slide.hWnd, 0, 255, LWA_ALPHA);
++                }
++            }
++            if (!abandoned.empty()) {
++                Wh_Log(L"%d animations abandoned, their taskbars were put at the end position",
++                       static_cast<int>(abandoned.size()));
++            }
++
++            // Removing the subclasses waits for the same busy thread with no
++            // time limit. Leave them and keep this DLL loaded instead: their
++            // procedure lives here.
++            HMODULE self = nullptr;
++            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++                                   GET_MODULE_HANDLE_EX_FLAG_PIN,
++                               reinterpret_cast<LPCWSTR>(&StopSlideAnimations),
++                               &self);
++            subclassesLeft = true;
 +        }
 +    }
 +
-+    RemoveSlideSubclasses();
++    if (!subclassesLeft) RemoveSlideSubclasses();
 +
 +    g_slidePumpStop = true;
 +    if (g_slideWakeEvent) SetEvent(g_slideWakeEvent);
@@ -988,6 +1160,7 @@ index e0aac71..6b5f65d 100644
 +           g_settings.animationType);
 +
 +    ++g_slideHookCalls;
++    const int request = NextSlideRequest(hWnd);
 +
 +    // Called on every slide so the signature stays current.
 +    const bool displayChanged = DisplayChangedSinceLastSlide();
@@ -1013,7 +1186,7 @@ index e0aac71..6b5f65d 100644
  
      if (g_settings.animationType == -1) {
          // No animation — snap to final position instantly.
-@@ -471,6 +1175,12 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
+@@ -471,6 +1345,12 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
          g_slideWindowThreadId = 0;
      } else {
          int animGen = ++g_animationGeneration;
@@ -1026,7 +1199,7 @@ index e0aac71..6b5f65d 100644
  
          RECT startRect;
          GetWindowRect(hWnd, &startRect);
-@@ -485,7 +1195,7 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
+@@ -485,32 +1365,74 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
                  SetWindowLongPtr(hWnd, GWL_EXSTYLE,
                                   exStyle | WS_EX_LAYERED);
              SetLayeredWindowAttributes(hWnd, 0, 0, LWA_ALPHA);
@@ -1035,21 +1208,71 @@ index e0aac71..6b5f65d 100644
  
              TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show,
                                          false);
-@@ -502,15 +1212,21 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
-             } else {
-                 SetLayeredWindowAttributes(hWnd, 0, 0, LWA_ALPHA);
+ 
++            // The original can re-enter this hook: that newer slide is
++            // Explorer's latest request and owns the taskbar, so don't move
++            // it back. Its recorded style already has this setup's
++            // WS_EX_LAYERED: give it the style from before the setup.
++            auto dropSuperseded = [&]() {
++                if (!HasSlide(hWnd)) {
++                    RestoreLayeredStyle(hWnd, exStyle);
++                } else if (AnimationUsesFade(g_slides[hWnd].animType)) {
++                    g_slides[hWnd].originalExStyle = exStyle;
++                }
++                Wh_Log(L"A newer slide started during the setup, this one is dropped");
++            };
++            if (IsSlideSuperseded(hWnd, request)) {
++                dropSuperseded();
++                return;
++            }
++
+             // Move back to hidden start position
+             SetWindowPos(hWnd, NULL, startRect.left, startRect.top,
+                          startRect.right - startRect.left,
+                          startRect.bottom - startRect.top,
+                          SWP_NOZORDER | SWP_NOACTIVATE);
+ 
+-            // Restore window style before custom animation
+-            if (addedLayered) {
+-                SetWindowLongPtr(hWnd, GWL_EXSTYLE, exStyle);
+-            } else {
+-                SetLayeredWindowAttributes(hWnd, 0, 0, LWA_ALPHA);
++            // The move can re-enter this hook as well.
++            if (IsSlideSuperseded(hWnd, request)) {
++                dropSuperseded();
++                return;
              }
 -            DwmFlush();
-+            FlushComposition();
  
 -            DoCustomAnimation(hWnd, &startRect, rect, show, animGen);
 -        } else {
++            // A fade starts right here: the taskbar is already layered at
++            // alpha 0 at its start position. Taking WS_EX_LAYERED off, waiting
++            // for a composition, putting it back and waiting again (as before
++            // fork.5) only held the taskbar thread for two more compositions.
++            const bool prepared = AnimationUsesFade(g_settings.animationType);
++            if (!prepared) {
++                // Restore window style before custom animation
++                if (addedLayered) {
++                    SetWindowLongPtr(hWnd, GWL_EXSTYLE, exStyle);
++                } else {
++                    SetLayeredWindowAttributes(hWnd, 0, 0, LWA_ALPHA);
++                }
++                FlushComposition();
++            }
++
 +            if (!StartSlideAsync(pThis, hWnd, &startRect, rect, monitor, show,
-+                                 refreshBoost)) {
++                                 refreshBoost, request,
++                                 prepared ? &exStyle : nullptr)) {
++                // DoCustomAnimation prepares the window itself and reads the
++                // style it restores at the end.
++                if (prepared && addedLayered) {
++                    SetWindowLongPtr(hWnd, GWL_EXSTYLE, exStyle);
++                }
 +                DoCustomAnimation(hWnd, &startRect, rect, show, animGen);
 +            }
 +        } else if (!StartSlideAsync(pThis, hWnd, &startRect, rect, monitor,
-+                                    show, refreshBoost)) {
++                                    show, refreshBoost, request, nullptr)) {
              DoCustomAnimation(hWnd, &startRect, rect, show, animGen);
  
              TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show,
@@ -1060,7 +1283,7 @@ index e0aac71..6b5f65d 100644
      }
  }
  
-@@ -527,6 +1243,9 @@ UINT_PTR WINAPI SetTimer_Hook(HWND hWnd,
+@@ -527,6 +1449,9 @@ UINT_PTR WINAPI SetTimer_Hook(HWND hWnd,
                  wcscmp(className, L"Shell_SecondaryTrayWnd") == 0) {
                  uElapse = (nIDEvent == 3) ? g_settings.unhideDelay
                                            : g_settings.hideDelay;
@@ -1070,7 +1293,7 @@ index e0aac71..6b5f65d 100644
              }
          }
      }
-@@ -590,6 +1309,17 @@ bool IsCursorAtMonitorEdge(POINT pt, HMONITOR hMon) {
+@@ -590,6 +1515,17 @@ bool IsCursorAtMonitorEdge(POINT pt, HMONITOR hMon) {
             pt.x <= mi.rcMonitor.left;
  }
  
@@ -1088,7 +1311,7 @@ index e0aac71..6b5f65d 100644
  DWORD WINAPI EdgeCheckThreadProc(LPVOID) {
      // Fast poll so we notice the cursor hitting the edge immediately.
      const DWORD pollInterval = 20;
-@@ -613,9 +1343,22 @@ DWORD WINAPI EdgeCheckThreadProc(LPVOID) {
+@@ -613,9 +1549,22 @@ DWORD WINAPI EdgeCheckThreadProc(LPVOID) {
                  if (lastRetryTime == 0 ||
                      now - lastRetryTime >= retryInterval) {
                      HWND hTaskbar = FindTaskbarForMonitor(hMon);
@@ -1113,7 +1336,7 @@ index e0aac71..6b5f65d 100644
                      }
                      lastRetryTime = now ? now : 1;
                  }
-@@ -885,6 +1628,10 @@ BOOL Wh_ModInit() {
+@@ -885,6 +1834,10 @@ BOOL Wh_ModInit() {
  
      LoadSettings();
  
@@ -1124,7 +1347,7 @@ index e0aac71..6b5f65d 100644
      g_winVersion = GetExplorerVersion();
      if (g_winVersion == WinVersion::Unsupported) {
          Wh_Log(L"Unsupported Windows version");
-@@ -953,6 +1700,11 @@ void Wh_ModAfterInit() {
+@@ -953,6 +1906,11 @@ void Wh_ModAfterInit() {
      }
  }
  

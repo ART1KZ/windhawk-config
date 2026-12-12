@@ -2,7 +2,7 @@
 // @id              windows-animations-drr
 // @name            Windows Animations (fork)
 // @description     Smooth minimize, restore, close, switch animations for windows.
-// @version         1.3.7-fork.5
+// @version         1.3.7-fork.6
 // @author          ReDrag
 // @github          https://github.com/redrag2105
 // @donateUrl       https://ko-fi.com/redrag2105
@@ -544,6 +544,9 @@ namespace AnimConstants {
     // position.
     // Valid hot HWND cache hits return before this wait.
     constexpr int UiaLookupWaitMs = 400;
+    // fork: longest time Explorer's taskbar thread waits for the first ghost
+    // frame of a minimize it issued (upstream: up to 500 ms).
+    constexpr DWORD ShellCallerFirstFrameWaitMs = 100;
     constexpr int UiaLookupInFlightMs = 3000;
     constexpr int UiaNegativeCacheMs = 10000;
     constexpr int UiaColdNegativeCacheMs = 500;
@@ -4530,7 +4533,27 @@ DWORD WINAPI UiaWorkerThread(LPVOID lpParam) {
                     pAutomation->CreatePropertyCondition(UIA_ControlTypePropertyId, varList, &pListItemCond);
                     if (pButtonCond && pListItemCond) pAutomation->CreateOrCondition(pButtonCond, pListItemCond, &pOrCond);
                     IUIAutomationElementArray* pArray = nullptr;
-                    if (pOrCond && SUCCEEDED(pTrayElement->FindAll(TreeScope_Descendants, pOrCond, &pArray)) && pArray) {
+                    // fork: fetch names and rectangles together with the
+                    // search. Per-element get_Current* calls are a round trip
+                    // each, served by Explorer's taskbar UI thread while the
+                    // taskbar animates; the cache makes it one round trip.
+                    IUIAutomationCacheRequest* pCacheRequest = nullptr;
+                    bool useCachedProps = false;
+                    if (pOrCond &&
+                        SUCCEEDED(pAutomation->CreateCacheRequest(&pCacheRequest)) &&
+                        pCacheRequest &&
+                        SUCCEEDED(pCacheRequest->AddProperty(UIA_NamePropertyId)) &&
+                        SUCCEEDED(pCacheRequest->AddProperty(UIA_BoundingRectanglePropertyId)) &&
+                        SUCCEEDED(pTrayElement->FindAllBuildCache(
+                            TreeScope_Descendants, pOrCond, pCacheRequest, &pArray)) &&
+                        pArray) {
+                        useCachedProps = true;
+                    } else if (pArray) {
+                        pArray->Release();
+                        pArray = nullptr;
+                    }
+                    if (pCacheRequest) pCacheRequest->Release();
+                    if (pOrCond && (pArray || SUCCEEDED(pTrayElement->FindAll(TreeScope_Descendants, pOrCond, &pArray))) && pArray) {
                         int length = 0;
                         pArray->get_Length(&length);
                         MONITORINFO mi{};
@@ -4564,7 +4587,9 @@ DWORD WINAPI UiaWorkerThread(LPVOID lpParam) {
                             IUIAutomationElement* pItem = nullptr;
                             if (SUCCEEDED(pArray->GetElement(i, &pItem)) && pItem) {
                                 BSTR name;
-                                if (SUCCEEDED(pItem->get_CurrentName(&name)) && name) {
+                                if (SUCCEEDED(useCachedProps ? pItem->get_CachedName(&name)
+                                                           : pItem->get_CurrentName(&name)) &&
+                                    name) {
                                     std::wstring uiaNameLower = name;
                                     std::transform(uiaNameLower.begin(), uiaNameLower.end(), uiaNameLower.begin(), ::towlower);
                                     if (!uiaNameLower.empty()) {
@@ -4598,7 +4623,9 @@ DWORD WINAPI UiaWorkerThread(LPVOID lpParam) {
                                         if (uiaNameLower.find(L"widgets") != std::wstring::npos) score -= 500;
                                         if (score >= AnimConstants::UiaMinAcceptScore && score > bestScore) {
                                             RECT bRect{};
-                                            if (SUCCEEDED(pItem->get_CurrentBoundingRectangle(&bRect)) &&
+                                            if (SUCCEEDED(useCachedProps
+                                                              ? pItem->get_CachedBoundingRectangle(&bRect)
+                                                              : pItem->get_CurrentBoundingRectangle(&bRect)) &&
                                                 MapPhysicalTaskbarRectToAnimationSpace(
                                                     taskbarTransform, &bRect)) {
                                                 const bool beforeNotificationArea =
@@ -4890,8 +4917,22 @@ POINT GetTaskbarButtonPositionAsync(
     // A learned HWND/process position is accurate enough for the current
     // animation. Let this worker refresh the cache without holding the app or
     // taskbar UI thread; only a never-located window pays the bounded lookup.
+    // fork: never inside Explorer. There the caller is typically the taskbar
+    // thread, which itself serves the taskbar's UIA peers, and this wait only
+    // pumps sent messages: it froze the taskbar for up to the full timeout.
+    // The worker still fills the cache for the next animation.
+    // Only the taskbar thread itself: File Explorer windows minimized with
+    // their own button also run in explorer.exe and may wait as before.
+    const HWND hTrayForWait = IsShellExplorerProcess()
+                                  ? FindWindowW(L"Shell_TrayWnd", nullptr)
+                                  : nullptr;
+    const bool onTaskbarThread =
+        hTrayForWait && GetWindowThreadProcessId(hTrayForWait, nullptr) ==
+                            GetCurrentThreadId();
     const DWORD effectiveWaitMs =
-        hasLearnedFallback ? 0 : AnimConstants::UiaLookupWaitMs;
+        (hasLearnedFallback || onTaskbarThread)
+            ? 0
+            : AnimConstants::UiaLookupWaitMs;
     if (effectiveWaitMs > 0) {
         const DWORD wait =
             WaitForHandleWithSentMessagePump(pending->done,
@@ -5228,12 +5269,17 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
     if (ghostW <= 0 || ghostH <= 0) {
         return 0; 
     }
+    // fork: like the minimize ghost, click-through (WS_EX_TRANSPARENT) and
+    // marked NonRudeHWND, so a near-fullscreen topmost ghost neither takes
+    // the mouse nor counts as a fullscreen app for the taskbar.
     HWND hGhost = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP |
+            WS_EX_TRANSPARENT,
         L"STATIC", NULL, WS_POPUP,
         ghostX, ghostY, ghostW, ghostH,
         NULL, NULL, NULL, NULL);
     if (!hGhost) return 0;
+    SetPropW(hGhost, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE));
     HTHUMBNAIL hThumb = NULL;
     HRESULT hr = DwmRegisterThumbnail(hGhost, hWnd, &hThumb);
     if (FAILED(hr)) {
@@ -5271,7 +5317,24 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
         DestroyWindow_Original(hGhost);
         return 0;
     }
-    ShowWindow_Original(hGhost, SW_SHOWNOACTIVATE);
+    // fork: show the ghost directly below the taskbar (as the minimize ghost
+    // does) instead of on top of it, so a window reaching the screen bottom
+    // does not cover a shown taskbar for the whole switch.
+    {
+        HWND hTray = FindTaskbarForMonitor(
+            MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST));
+        // Below the taskbar only while it is topmost: Explorer drops
+        // topmost from it in front of a fullscreen app, and inserting after
+        // it then would take topmost off the ghost too.
+        if (!hTray || !IsWindow(hTray) ||
+            !(GetWindowLongW(hTray, GWL_EXSTYLE) & WS_EX_TOPMOST) ||
+            !SetWindowPos_Original(
+                hGhost, hTray, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                    SWP_NOOWNERZORDER | SWP_SHOWWINDOW)) {
+            ShowWindow_Original(hGhost, SW_SHOWNOACTIVATE);
+        }
+    }
     FlushDwmOrYield();
     if (IsDiagnosticLoggingEnabled()) {
         Wh_Log(L"Switch first frame ready hwnd=%p startup_ms=%lu fullExplorerRepair=%d",
@@ -12013,12 +12076,25 @@ bool StartAnimation(HWND hWnd, BOOL rising, LONG_PTR originalExStyle, BOOL cloak
                 !onTargetThread && effectStyle == 0 &&
                 g_gpuAcceleration.load(std::memory_order_relaxed) &&
                 !GetSystemMetrics(SM_REMOTESESSION);
-            const DWORD firstFrameWaitMs =
+            DWORD firstFrameWaitMs =
                 (!rising && !isClosing &&
                  ((effectStyle >= 1 && effectStyle <= 7) ||
                   crossThreadGpuGenie))
                     ? 500
                     : 200;
+            // fork: a minimize issued by Explorer (a taskbar-button click)
+            // runs here on the taskbar UI thread, and this wait pumps only
+            // sent messages: input, timers and the taskbar's own animation
+            // frames stall until the ghost's first frame. A warm first frame
+            // arrives well within this cap, so the no-flash handoff is kept;
+            // only a cold start no longer freezes the taskbar for 500 ms.
+            // Classic Show Desktop keeps its upstream timing.
+            if (!rising && !isClosing && !onTargetThread &&
+                IsShellExplorerProcess() &&
+                !IsClassicShowDesktopOperation() &&
+                firstFrameWaitMs > AnimConstants::ShellCallerFirstFrameWaitMs) {
+                firstFrameWaitMs = AnimConstants::ShellCallerFirstFrameWaitMs;
+            }
             if (waitForFirstFrame) {
                 WaitForHandleWithSentMessagePump(hFirstShown,
                                                  firstFrameWaitMs);

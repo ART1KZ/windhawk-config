@@ -1,5 +1,5 @@
 diff --git a/upstream.wh.cpp b/windows-animations-drr.wh.cpp
-index e1b2b72..8f48510 100644
+index e1b2b72..f8437dc 100644
 --- a/upstream.wh.cpp
 +++ b/windows-animations-drr.wh.cpp
 @@ -1,8 +1,8 @@
@@ -10,7 +10,7 @@ index e1b2b72..8f48510 100644
 +// @name            Windows Animations (fork)
  // @description     Smooth minimize, restore, close, switch animations for windows.
 -// @version         1.3.7
-+// @version         1.3.7-fork.5
++// @version         1.3.7-fork.6
  // @author          ReDrag
  // @github          https://github.com/redrag2105
  // @donateUrl       https://ko-fi.com/redrag2105
@@ -30,7 +30,17 @@ index e1b2b72..8f48510 100644
      constexpr float MinimizeSpread = 0.65f;
      constexpr float PerlinNoiseScale = 150.0f;
      constexpr float PerlinLifeSpan = 0.15f;
-@@ -1204,6 +1211,291 @@ static LONG NonZeroTick() {
+@@ -537,6 +544,9 @@ namespace AnimConstants {
+     // position.
+     // Valid hot HWND cache hits return before this wait.
+     constexpr int UiaLookupWaitMs = 400;
++    // fork: longest time Explorer's taskbar thread waits for the first ghost
++    // frame of a minimize it issued (upstream: up to 500 ms).
++    constexpr DWORD ShellCallerFirstFrameWaitMs = 100;
+     constexpr int UiaLookupInFlightMs = 3000;
+     constexpr int UiaNegativeCacheMs = 10000;
+     constexpr int UiaColdNegativeCacheMs = 500;
+@@ -1204,6 +1214,291 @@ static LONG NonZeroTick() {
  static void FlushDwmOrYield() {
      if (FAILED(DwmFlush())) Sleep(1);
  }
@@ -322,7 +332,7 @@ index e1b2b72..8f48510 100644
  static void PulseSharedHeartbeatLocked() {
      if (!g_pSharedState || !g_sharedStateWritable) return;
      InterlockedExchange(&g_pSharedState->heartbeatTick, NonZeroTick());
-@@ -1245,7 +1537,9 @@ static void TouchAltTabSession() {
+@@ -1245,7 +1540,9 @@ static void TouchAltTabSession() {
      }
  }
  static bool EnsureSharedStateMapped();
@@ -333,7 +343,7 @@ index e1b2b72..8f48510 100644
      if (!EnsureSharedStateMapped()) return false;
      LONG epoch = 0;
      LONG heartbeat = 0;
-@@ -1287,6 +1581,7 @@ static bool ConsumeAltTabIntent(HWND target, DWORD eventTime) {
+@@ -1287,6 +1584,7 @@ static bool ConsumeAltTabIntent(HWND target, DWORD eventTime) {
          !g_consumedGeneration.compare_exchange_strong(consumed, generation, std::memory_order_relaxed)) {
          return false;
      }
@@ -341,7 +351,82 @@ index e1b2b72..8f48510 100644
      return true;
  }
  static bool IsAltTabSourceCandidate(HWND hWnd) {
-@@ -4751,9 +5046,12 @@ static void StartAltTabSessionPoll() {
+@@ -4235,7 +4533,27 @@ DWORD WINAPI UiaWorkerThread(LPVOID lpParam) {
+                     pAutomation->CreatePropertyCondition(UIA_ControlTypePropertyId, varList, &pListItemCond);
+                     if (pButtonCond && pListItemCond) pAutomation->CreateOrCondition(pButtonCond, pListItemCond, &pOrCond);
+                     IUIAutomationElementArray* pArray = nullptr;
+-                    if (pOrCond && SUCCEEDED(pTrayElement->FindAll(TreeScope_Descendants, pOrCond, &pArray)) && pArray) {
++                    // fork: fetch names and rectangles together with the
++                    // search. Per-element get_Current* calls are a round trip
++                    // each, served by Explorer's taskbar UI thread while the
++                    // taskbar animates; the cache makes it one round trip.
++                    IUIAutomationCacheRequest* pCacheRequest = nullptr;
++                    bool useCachedProps = false;
++                    if (pOrCond &&
++                        SUCCEEDED(pAutomation->CreateCacheRequest(&pCacheRequest)) &&
++                        pCacheRequest &&
++                        SUCCEEDED(pCacheRequest->AddProperty(UIA_NamePropertyId)) &&
++                        SUCCEEDED(pCacheRequest->AddProperty(UIA_BoundingRectanglePropertyId)) &&
++                        SUCCEEDED(pTrayElement->FindAllBuildCache(
++                            TreeScope_Descendants, pOrCond, pCacheRequest, &pArray)) &&
++                        pArray) {
++                        useCachedProps = true;
++                    } else if (pArray) {
++                        pArray->Release();
++                        pArray = nullptr;
++                    }
++                    if (pCacheRequest) pCacheRequest->Release();
++                    if (pOrCond && (pArray || SUCCEEDED(pTrayElement->FindAll(TreeScope_Descendants, pOrCond, &pArray))) && pArray) {
+                         int length = 0;
+                         pArray->get_Length(&length);
+                         MONITORINFO mi{};
+@@ -4269,7 +4587,9 @@ DWORD WINAPI UiaWorkerThread(LPVOID lpParam) {
+                             IUIAutomationElement* pItem = nullptr;
+                             if (SUCCEEDED(pArray->GetElement(i, &pItem)) && pItem) {
+                                 BSTR name;
+-                                if (SUCCEEDED(pItem->get_CurrentName(&name)) && name) {
++                                if (SUCCEEDED(useCachedProps ? pItem->get_CachedName(&name)
++                                                           : pItem->get_CurrentName(&name)) &&
++                                    name) {
+                                     std::wstring uiaNameLower = name;
+                                     std::transform(uiaNameLower.begin(), uiaNameLower.end(), uiaNameLower.begin(), ::towlower);
+                                     if (!uiaNameLower.empty()) {
+@@ -4303,7 +4623,9 @@ DWORD WINAPI UiaWorkerThread(LPVOID lpParam) {
+                                         if (uiaNameLower.find(L"widgets") != std::wstring::npos) score -= 500;
+                                         if (score >= AnimConstants::UiaMinAcceptScore && score > bestScore) {
+                                             RECT bRect{};
+-                                            if (SUCCEEDED(pItem->get_CurrentBoundingRectangle(&bRect)) &&
++                                            if (SUCCEEDED(useCachedProps
++                                                              ? pItem->get_CachedBoundingRectangle(&bRect)
++                                                              : pItem->get_CurrentBoundingRectangle(&bRect)) &&
+                                                 MapPhysicalTaskbarRectToAnimationSpace(
+                                                     taskbarTransform, &bRect)) {
+                                                 const bool beforeNotificationArea =
+@@ -4595,8 +4917,22 @@ POINT GetTaskbarButtonPositionAsync(
+     // A learned HWND/process position is accurate enough for the current
+     // animation. Let this worker refresh the cache without holding the app or
+     // taskbar UI thread; only a never-located window pays the bounded lookup.
++    // fork: never inside Explorer. There the caller is typically the taskbar
++    // thread, which itself serves the taskbar's UIA peers, and this wait only
++    // pumps sent messages: it froze the taskbar for up to the full timeout.
++    // The worker still fills the cache for the next animation.
++    // Only the taskbar thread itself: File Explorer windows minimized with
++    // their own button also run in explorer.exe and may wait as before.
++    const HWND hTrayForWait = IsShellExplorerProcess()
++                                  ? FindWindowW(L"Shell_TrayWnd", nullptr)
++                                  : nullptr;
++    const bool onTaskbarThread =
++        hTrayForWait && GetWindowThreadProcessId(hTrayForWait, nullptr) ==
++                            GetCurrentThreadId();
+     const DWORD effectiveWaitMs =
+-        hasLearnedFallback ? 0 : AnimConstants::UiaLookupWaitMs;
++        (hasLearnedFallback || onTaskbarThread)
++            ? 0
++            : AnimConstants::UiaLookupWaitMs;
+     if (effectiveWaitMs > 0) {
+         const DWORD wait =
+             WaitForHandleWithSentMessagePump(pending->done,
+@@ -4751,9 +5087,12 @@ static void StartAltTabSessionPoll() {
          }
      }
      g_altTabSessionPollRunning.store(true, std::memory_order_relaxed);
@@ -354,7 +439,7 @@ index e1b2b72..8f48510 100644
      }
  }
  DWORD WINAPI AltTabSessionPollThread(LPVOID lpParam) {
-@@ -4764,6 +5062,9 @@ DWORD WINAPI AltTabSessionPollThread(LPVOID lpParam) {
+@@ -4764,6 +5103,9 @@ DWORD WINAPI AltTabSessionPollThread(LPVOID lpParam) {
          if (!(GetAsyncKeyState(VK_MENU) & 0x8000)) break;
          Sleep(AnimConstants::AltTabPollMs);
      }
@@ -364,7 +449,7 @@ index e1b2b72..8f48510 100644
      g_altTabSessionPollRunning.store(false, std::memory_order_relaxed);
      return 0;
  }
-@@ -4845,8 +5146,10 @@ DWORD WINAPI ExplorerFgHookThread(LPVOID lpParam) {
+@@ -4845,8 +5187,10 @@ DWORD WINAPI ExplorerFgHookThread(LPVOID lpParam) {
  }
  static bool ConsumeAltTabIntentForForeground(HWND hWnd,
                                               DWORD eventTime,
@@ -376,7 +461,7 @@ index e1b2b72..8f48510 100644
      const SwsSelectionIntent swsIntent =
          ConsumeSwsSelectionIntent(hWnd, eventTime);
      if (swsIntent != SwsSelectionIntent::Unavailable) {
-@@ -4854,7 +5157,7 @@ static bool ConsumeAltTabIntentForForeground(HWND hWnd,
+@@ -4854,7 +5198,7 @@ static bool ConsumeAltTabIntentForForeground(HWND hWnd,
          if (swsSelectionOut) *swsSelectionOut = accepted;
          return accepted;
      }
@@ -385,7 +470,7 @@ index e1b2b72..8f48510 100644
      if (!IsShellExplorerProcess() ||
          !(GetAsyncKeyState(VK_MENU) & 0x8000) ||
          g_altTabSessionPollRunning.load(std::memory_order_relaxed)) {
-@@ -4873,7 +5176,7 @@ static bool ConsumeAltTabIntentForForeground(HWND hWnd,
+@@ -4873,7 +5217,7 @@ static bool ConsumeAltTabIntentForForeground(HWND hWnd,
      }
      BeginAltTabSession(source);
      StartAltTabSessionPoll();
@@ -394,7 +479,7 @@ index e1b2b72..8f48510 100644
  }
  DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
      SwitchAnimData* data = (SwitchAnimData*)lpParam;
-@@ -4908,6 +5211,10 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
+@@ -4908,6 +5252,10 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
          }
      } guard{hWnd, needsFullExplorerRepair};
      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
@@ -405,7 +490,26 @@ index e1b2b72..8f48510 100644
      RECT winRect;
      if (g_unloading.load(std::memory_order_relaxed) || !IsWindow(hWnd) || !IsAppMainWindow(hWnd, true) || !GetWindowRect(hWnd, &winRect)) {
          return 0; 
-@@ -4935,15 +5242,28 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
+@@ -4921,12 +5269,17 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
+     if (ghostW <= 0 || ghostH <= 0) {
+         return 0; 
+     }
++    // fork: like the minimize ghost, click-through (WS_EX_TRANSPARENT) and
++    // marked NonRudeHWND, so a near-fullscreen topmost ghost neither takes
++    // the mouse nor counts as a fullscreen app for the taskbar.
+     HWND hGhost = CreateWindowExW(
+-        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
++        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP |
++            WS_EX_TRANSPARENT,
+         L"STATIC", NULL, WS_POPUP,
+         ghostX, ghostY, ghostW, ghostH,
+         NULL, NULL, NULL, NULL);
+     if (!hGhost) return 0;
++    SetPropW(hGhost, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE));
+     HTHUMBNAIL hThumb = NULL;
+     HRESULT hr = DwmRegisterThumbnail(hGhost, hWnd, &hThumb);
+     if (FAILED(hr)) {
+@@ -4935,15 +5288,28 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
          return 0;
      }
      SetPropW(hGhost, kPropSwitchAnimationGhost, reinterpret_cast<HANDLE>(TRUE));
@@ -439,7 +543,33 @@ index e1b2b72..8f48510 100644
      hr = DwmUpdateThumbnailProperties(hThumb, &initialProps);
      if (FAILED(hr)) {
          Wh_Log(L"Switch thumbnail setup failed hwnd=%p hr=0x%08X", hWnd, hr);
-@@ -4988,14 +5308,16 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
+@@ -4951,7 +5317,24 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
+         DestroyWindow_Original(hGhost);
+         return 0;
+     }
+-    ShowWindow_Original(hGhost, SW_SHOWNOACTIVATE);
++    // fork: show the ghost directly below the taskbar (as the minimize ghost
++    // does) instead of on top of it, so a window reaching the screen bottom
++    // does not cover a shown taskbar for the whole switch.
++    {
++        HWND hTray = FindTaskbarForMonitor(
++            MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST));
++        // Below the taskbar only while it is topmost: Explorer drops
++        // topmost from it in front of a fullscreen app, and inserting after
++        // it then would take topmost off the ghost too.
++        if (!hTray || !IsWindow(hTray) ||
++            !(GetWindowLongW(hTray, GWL_EXSTYLE) & WS_EX_TOPMOST) ||
++            !SetWindowPos_Original(
++                hGhost, hTray, 0, 0, 0, 0,
++                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
++                    SWP_NOOWNERZORDER | SWP_SHOWWINDOW)) {
++            ShowWindow_Original(hGhost, SW_SHOWNOACTIVATE);
++        }
++    }
+     FlushDwmOrYield();
+     if (IsDiagnosticLoggingEnabled()) {
+         Wh_Log(L"Switch first frame ready hwnd=%p startup_ms=%lu fullExplorerRepair=%d",
+@@ -4988,14 +5371,16 @@ DWORD WINAPI SwitchingAnimThread(LPVOID lpParam) {
          DWM_THUMBNAIL_PROPERTIES props{};
          props.dwFlags = DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY;
          props.fVisible = TRUE;
@@ -458,7 +588,7 @@ index e1b2b72..8f48510 100644
      }
      if (IsWindow(hWnd)) {
          RestoreSwitchTargetAfterUncloak(hWnd,
-@@ -5017,8 +5339,9 @@ void CALLBACK ForegroundEventProc(HWINEVENTHOOK, DWORD event, HWND hWnd,
+@@ -5017,8 +5402,9 @@ void CALLBACK ForegroundEventProc(HWINEVENTHOOK, DWORD event, HWND hWnd,
      if (windowPid != GetCurrentProcessId() || GetForegroundWindow() != hWnd ||
          IsIconic(hWnd) || !IsAppMainWindow(hWnd, true)) return;
      bool swsSelection = false;
@@ -469,7 +599,7 @@ index e1b2b72..8f48510 100644
      {
          std::lock_guard<std::mutex> lock(g_StateMutex);
          if (!g_AnimActive.insert(hWnd).second) {
-@@ -5044,10 +5367,19 @@ void CALLBACK ForegroundEventProc(HWINEVENTHOOK, DWORD event, HWND hWnd,
+@@ -5044,10 +5430,19 @@ void CALLBACK ForegroundEventProc(HWINEVENTHOOK, DWORD event, HWND hWnd,
                 static_cast<unsigned long>(dwmsEventTime
                     ? preparedTick - dwmsEventTime : 0));
      }
@@ -492,7 +622,7 @@ index e1b2b72..8f48510 100644
      if (!data || !StartWorkerThread(SwitchingAnimThread, data)) {
          Wh_Log(L"Switch animation worker failed hwnd=%p", hWnd);
          // The repair helper itself upgrades active AccentBlur to full repair.
-@@ -7704,6 +8036,11 @@ private:
+@@ -7704,6 +8099,11 @@ private:
      bool usingGpuBackend = false;
      GpuEffectPresenter gpuPresenter;
      std::vector<ShatterBlock> shatterBlocks;
@@ -504,7 +634,7 @@ index e1b2b72..8f48510 100644
      // Close particles occupy a regular block grid. Their source coordinates
      // are implicit in vector order, so only effect-specific physics values
      // and a compact intrusive active-list link need to be stored per block.
-@@ -7844,6 +8181,18 @@ private:
+@@ -7844,6 +8244,18 @@ private:
              }
          }
      }
@@ -523,7 +653,7 @@ index e1b2b72..8f48510 100644
      inline void DrawBlockScaled(int srcX, int srcY, int srcW, int srcH, int dstX, int dstY, int dstW,
                                  int dstH, float alpha) {
          if (dstW < 1 || dstH < 1 || srcW < 1 || srcH < 1 || alpha <= 0.0f) return;
-@@ -8331,13 +8680,36 @@ private:
+@@ -8331,13 +8743,36 @@ private:
          const float boundary = p * 1.7f - 0.15f;
          const int dstBaseX = origLeft - boundLeft;
          const int dstBaseY = origTop - boundTop;
@@ -562,7 +692,7 @@ index e1b2b72..8f48510 100644
              DrawBlock(b.srcX, b.srcY, dstBaseX + b.srcX, dstBaseY + b.srcY, reveal, b.bw, b.bh);
          }
      }
-@@ -8574,15 +8946,50 @@ private:
+@@ -8574,15 +9009,50 @@ private:
                      srcBits + static_cast<size_t>(sourceY) * srcStride;
                  uint32_t* destinationRow = reinterpret_cast<uint32_t*>(
                      pBits + static_cast<size_t>(canvasAxis) * canvasStride);
@@ -622,7 +752,7 @@ index e1b2b72..8f48510 100644
                  }
              } else {
                  const int sourceX = Clamp(
-@@ -9428,6 +9835,8 @@ public:
+@@ -9428,6 +9898,8 @@ public:
              return PresentGpuQuad(CalculateSwellFrame(0.0f));
          }
          ClearCpuCanvas();
@@ -631,7 +761,7 @@ index e1b2b72..8f48510 100644
          const LONGLONG effectStartTick = ReadTelemetryCounter();
          if (!data->isRising) {
              const int dstX = origLeft - boundLeft;
-@@ -9475,6 +9884,7 @@ public:
+@@ -9475,6 +9947,7 @@ public:
              }
              return v;
          };
@@ -639,7 +769,7 @@ index e1b2b72..8f48510 100644
          const float aspect = (float)W / (float)std::max(1, H);
          const int fieldStep = std::max(8, std::min(W, H) / 48);
          const int drawStep = std::max(4, fieldStep / 2);
-@@ -10082,6 +10492,12 @@ public:
+@@ -10082,6 +10555,12 @@ public:
          return true;
      }
      void RunLoop() {
@@ -652,7 +782,7 @@ index e1b2b72..8f48510 100644
          LARGE_INTEGER qpcFreq, qpcStart, qpcNow;
          QueryPerformanceFrequency(&qpcFreq);
          QueryPerformanceCounter(&qpcStart);
-@@ -10155,8 +10571,15 @@ public:
+@@ -10155,8 +10634,15 @@ public:
                  DispatchMessageW(&msg);
              }
              if (!data->isClosing) TryReverseToWantedDirection(qpcFreq, qpcStart);
@@ -669,7 +799,7 @@ index e1b2b72..8f48510 100644
              const LONGLONG pacingWaitStart =
                  telemetryEnabled && waitForFramePacing ? []() {
                      LARGE_INTEGER counter{};
-@@ -10167,8 +10590,13 @@ public:
+@@ -10167,8 +10653,13 @@ public:
                  RecordTelemetryFrameSample(pacingWaitStart, false);
                  break;
              }
@@ -684,7 +814,7 @@ index e1b2b72..8f48510 100644
              }
              // A minimize/restore request can reverse while the worker is
              // sleeping for the next refresh. Apply it before calculating this
-@@ -10206,7 +10634,11 @@ public:
+@@ -10206,7 +10697,11 @@ public:
                      presented = PresentGpuQuad(frame);
                  }
              } else {
@@ -697,7 +827,7 @@ index e1b2b72..8f48510 100644
                  const LONGLONG effectStartTick = ReadTelemetryCounter();
                  float fade = 1.0f;
                  if (data->isClosing) {
-@@ -10252,11 +10684,19 @@ public:
+@@ -10252,11 +10747,19 @@ public:
                  // refresh timer only limits how often frames are submitted.
                  FlushDwmOrYield();
              }
@@ -718,7 +848,7 @@ index e1b2b72..8f48510 100644
                  if (nextFrameDeadline <= afterPresent.QuadPart) {
                      // Rendering already consumed this deadline. Discard all
                      // missed slots and rebase to completion time so a slow
-@@ -10271,7 +10711,7 @@ public:
+@@ -10271,7 +10774,7 @@ public:
                  if (!data->isClosing && TryReverseToWantedDirection(qpcFreq, qpcStart)) continue;
                  break;
              }
@@ -727,7 +857,34 @@ index e1b2b72..8f48510 100644
                  (!presentingFirstFrame || !firstFrameDwmSynchronized)) {
                  FlushDwmOrYield();
              }
-@@ -13124,6 +13564,47 @@ static bool PrepareLaunchAnim(HWND hWnd, int nCmdShow, LONG_PTR* origExOut,
+@@ -11573,12 +12076,25 @@ bool StartAnimation(HWND hWnd, BOOL rising, LONG_PTR originalExStyle, BOOL cloak
+                 !onTargetThread && effectStyle == 0 &&
+                 g_gpuAcceleration.load(std::memory_order_relaxed) &&
+                 !GetSystemMetrics(SM_REMOTESESSION);
+-            const DWORD firstFrameWaitMs =
++            DWORD firstFrameWaitMs =
+                 (!rising && !isClosing &&
+                  ((effectStyle >= 1 && effectStyle <= 7) ||
+                   crossThreadGpuGenie))
+                     ? 500
+                     : 200;
++            // fork: a minimize issued by Explorer (a taskbar-button click)
++            // runs here on the taskbar UI thread, and this wait pumps only
++            // sent messages: input, timers and the taskbar's own animation
++            // frames stall until the ghost's first frame. A warm first frame
++            // arrives well within this cap, so the no-flash handoff is kept;
++            // only a cold start no longer freezes the taskbar for 500 ms.
++            // Classic Show Desktop keeps its upstream timing.
++            if (!rising && !isClosing && !onTargetThread &&
++                IsShellExplorerProcess() &&
++                !IsClassicShowDesktopOperation() &&
++                firstFrameWaitMs > AnimConstants::ShellCallerFirstFrameWaitMs) {
++                firstFrameWaitMs = AnimConstants::ShellCallerFirstFrameWaitMs;
++            }
+             if (waitForFirstFrame) {
+                 WaitForHandleWithSentMessagePump(hFirstShown,
+                                                  firstFrameWaitMs);
+@@ -13124,6 +13640,47 @@ static bool PrepareLaunchAnim(HWND hWnd, int nCmdShow, LONG_PTR* origExOut,
      }
      return true;
  }
@@ -775,7 +932,7 @@ index e1b2b72..8f48510 100644
  static bool CaptureLaunchSnapshot(HWND hWnd, ULONG_PTR* snapshotTokenOut) {
      if (!hWnd || !snapshotTokenOut ||
          GetWindowThreadProcessId(hWnd, nullptr) != GetCurrentThreadId() ||
-@@ -13157,6 +13638,22 @@ static bool CaptureLaunchSnapshot(HWND hWnd, ULONG_PTR* snapshotTokenOut) {
+@@ -13157,6 +13714,22 @@ static bool CaptureLaunchSnapshot(HWND hWnd, ULONG_PTR* snapshotTokenOut) {
                      bits = nullptr;
                  } else {
                      GdiFlush();
@@ -798,7 +955,7 @@ index e1b2b72..8f48510 100644
                  }
              }
          }
-@@ -14492,4 +14989,7 @@ void Wh_ModUninit() {
+@@ -14492,4 +15065,7 @@ void Wh_ModUninit() {
      }
      CloseSharedEffectShuffleState();
      CloseSharedState();

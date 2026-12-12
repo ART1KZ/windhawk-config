@@ -1,5 +1,5 @@
 diff --git a/upstream.wh.cpp b/taskbar-dock-animation-precise.wh.cpp
-index e56788a..5cf0009 100644
+index e56788a..ca305d8 100644
 --- a/upstream.wh.cpp
 +++ b/taskbar-dock-animation-precise.wh.cpp
 @@ -1,6 +1,6 @@
@@ -16,11 +16,51 @@ index e56788a..5cf0009 100644
  // @description:pt-BR Anima os ícones da barra de tarefas ao passar o mouse, como no macOS
  // @description:it-IT Anima le icone della barra delle applicazioni al passaggio del mouse, come su macOS
 -// @version           1.9.2
-+// @version           1.9.2-fork.1
++// @version           1.9.2-fork.2
  // @author            Ph0en1x-dev
  // @github            https://github.com/Ph0en1x-dev
  // @include           explorer.exe
-@@ -436,9 +436,10 @@ void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity,
+@@ -283,6 +283,9 @@ struct {
+ // Global flags
+ std::atomic<bool> g_taskbarViewDllLoaded = false;
+ std::atomic<bool> g_hooksApplied = false;
++// Set first in Wh_ModBeforeUninit: the pointer hooks stay live until Windhawk
++// removes them, and must not start a new render loop that outlives the DLL.
++std::atomic<bool> g_unloading = false;
+ 
+ // Animation Loop Globals
+ winrt::event_token g_renderingToken;
+@@ -338,7 +341,7 @@ std::map<void*, DockAnimationContext> g_contexts;
+ 
+ // Prototypes
+ void LoadSettings();
+-void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity, double dtSec);
++bool ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity, double dtSec);
+ void InitializeAnimationHooks(void* pThis, FrameworkElement const& taskbarFrame);
+ void OnTaskbarPointerMoved(void* pThis_key, Input::PointerRoutedEventArgs const& args);
+ void OnTaskbarPointerExited(void* pThis_key);
+@@ -395,7 +398,9 @@ double CalculateScale(double distance, double radius, double maxScale) {
+     return (maxScale - 1.0) * factor + 1.0;
+ }
+ 
+-void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity, double dtSec) {
++// Returns true while something still moves (an icon has not reached its target
++// yet, or the bounce is playing), so the render loop knows when it can idle.
++bool ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity, double dtSec) {
+     const double spacingFactor = g_settings.spacingFactor;
+     std::vector<double> scales(ctx.icons.size());
+     std::vector<double> extraWidths(ctx.icons.size());
+@@ -403,7 +408,8 @@ void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity,
+     size_t closestIconIndex = (size_t)-1;
+     double minDistance = g_settings.effectRadius + 1.0;
+     auto taskbarFrame = ctx.taskbarFrame.get();
+-    if (!taskbarFrame) return;
++    if (!taskbarFrame) return false;
++    bool moving = false;
+     for (size_t i = 0; i < ctx.icons.size(); i++) {
+         auto element = ctx.icons[i].element.get();
+         if (!element) continue;
+@@ -436,9 +442,10 @@ void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity,
  
      if (g_isBouncing && closestIconIndex != (size_t)-1 &&
          minDistance < (g_settings.effectRadius / 2.0)) {       
@@ -34,8 +74,144 @@ index e56788a..5cf0009 100644
          double t = std::fmod(elapsed_ms, BOUNCE_PERIOD_MS) / BOUNCE_PERIOD_MS;
          double normalizedWave = std::sin(t * 3.14159);
          bounceScaleFactor = 1.0 + (normalizedWave * BOUNCE_SCALE_AMOUNT);
-@@ -1075,9 +1076,10 @@ void OnCompositionTargetRendering(winrt::Windows::Foundation::IInspectable const
+@@ -446,6 +453,7 @@ void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity,
+         if (g_settings.mirrorAnimation) {
+             bounceTranslateY *= -1.0;
+         }
++        moving = true;
+     }
+ 
+     double alpha = 1.0;
+@@ -482,6 +490,10 @@ void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity,
+             ctx.icons[i].state.waveScale = targetScale;
+             ctx.icons[i].state.waveTranslateX = targetTranslateX;
+         }
++        if (std::abs(targetScale - ctx.icons[i].state.waveScale) > 0.001 ||
++            std::abs(targetTranslateX - ctx.icons[i].state.waveTranslateX) > 0.01) {
++            moving = true;
++        }
+ 
+         waveScale.ScaleX(ctx.icons[i].state.waveScale);
+         waveScale.ScaleY(ctx.icons[i].state.waveScale);
+@@ -502,6 +514,7 @@ void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity,
+             bounceTranslate.Y(0.0);
+         }
+     }
++    return moving;
+ }
+ 
+ void ResetAllIconScales(std::vector<TaskbarIconInfo>& icons) {
+@@ -568,6 +581,13 @@ void OnTaskbarPointerExited(void* pThis_key) {
+         if (g_activeContextKey.load() == pThis_key) {
+             g_isMouseInside = false;
+             g_isBouncing = false;
++            // The loop may be idle (everything reached its target): restart it
++            // so the focus-out fade runs and the icons return to normal size.
++            if (!g_isRenderingHooked.exchange(true)) {
++                g_lastRenderTime = std::chrono::steady_clock::now();
++                g_renderingToken = Media::CompositionTarget::Rendering(OnCompositionTargetRendering);
++                Wh_Log(L"DockAnimation: Restarted render loop (FocusOut).");
++            }
+         }
+     } catch (winrt::hresult_error const& e) {
+         Wh_Log(L"DockAnimation: HRESULT Error in OnTaskbarPointerExited: %s", e.message().c_str());
+@@ -699,6 +719,34 @@ static void ResetElementTransforms(FrameworkElement const& element) {
+     if (bounceTranslate) { bounceTranslate.Y(0.0); }
+ }
+ 
++// Left edge of the element in frame coordinates as laid out, without the mod's
++// own transform group. TransformToVisual includes the element's RenderTransform,
++// so measuring point (0,0) while the icon is magnified or shifted moved the
++// recorded centre and the magnification peak drifted off the cursor.
++static double MeasureLayoutX(FrameworkElement const& e, FrameworkElement const& frame) {
++    double localX = 0.0;
++    auto tg = e.RenderTransform().try_as<TransformGroup>();
++    if (tg && tg.Children().Size() >= 4) {
++        auto waveScale = tg.Children().GetAt(0).try_as<ScaleTransform>();
++        auto waveTranslate = tg.Children().GetAt(1).try_as<TranslateTransform>();
++        auto bounceScale = tg.Children().GetAt(2).try_as<ScaleTransform>();
++        auto bounceTranslate = tg.Children().GetAt(3).try_as<TranslateTransform>();
++        if (waveScale && waveTranslate && bounceScale && bounceTranslate) {
++            double s = waveScale.ScaleX();
++            double tx = waveTranslate.X();
++            double b = bounceScale.ScaleX();
++            double btx = bounceTranslate.X();
++            if (s > 0.01 && b > 0.01) {
++                // Own transform around origin o: x' = o + b*(s*(x - o) + tx) + btx.
++                // Find the local x that it maps to the layout left edge (x' = 0).
++                double o = e.RenderTransformOrigin().X * e.ActualWidth();
++                localX = o - ((o + btx) / b + tx) / s;
++            }
++        }
++    }
++    return e.TransformToVisual(frame).TransformPoint({(float)localX, 0.0f}).X;
++}
++
+ static bool RebaseIconGeometryFast(DockAnimationContext& ctx) {
+     auto frame = ctx.taskbarFrame.get();
+     if (!frame) return false;
+@@ -722,8 +770,7 @@ static bool RebaseIconGeometryFast(DockAnimationContext& ctx) {
+             double oldX = info.originalCenterX;
+             double oldW = info.elementWidth;
+ 
+-            auto t = e.TransformToVisual(frame);
+-            auto pt = t.TransformPoint({0, 0});
++            double layoutX = MeasureLayoutX(e, frame);
+             double w = e.ActualWidth();
+             info.elementWidth = w;
+ 
+@@ -732,7 +779,7 @@ static bool RebaseIconGeometryFast(DockAnimationContext& ctx) {
+                 : (g_settings.mirrorAnimation ? 0.0f : 1.0f);
+ 
+             if (g_settings.taskbarLabelsMode) {
+-                double newStartX = pt.X;
++                double newStartX = layoutX;
+                 info.originalCenterX = newStartX;
+ 
+                 float iconCenterPx = 24.0f;
+@@ -741,7 +788,7 @@ static bool RebaseIconGeometryFast(DockAnimationContext& ctx) {
+ 
+                 if (std::abs(newStartX - oldX) > 0.5) changed = true;
+             } else {
+-                double newCenterX = pt.X + (w / 2.0);
++                double newCenterX = layoutX + (w / 2.0);
+                 info.originalCenterX = newCenterX;
+ 
+                 e.RenderTransformOrigin({ 0.5f, yOrigin });
+@@ -863,9 +910,6 @@ void RefreshIconPositions(DockAnimationContext& ctx) {
+                 ? 0.5f
+                 : (g_settings.mirrorAnimation ? 0.0f : 1.0f);
+ 
+-            auto transform = element.TransformToVisual(taskbarFrame);
+-            auto point = transform.TransformPoint({0, 0});
+-
+             TaskbarIconInfo info;
+             info.element = element;
+             info.elementWidth = element.ActualWidth();
+@@ -876,10 +920,10 @@ void RefreshIconPositions(DockAnimationContext& ctx) {
+                     (info.elementWidth > 0) ? (iconCenterPx / (float)info.elementWidth) : 0.5f;
+ 
+                 element.RenderTransformOrigin({ iconCenterProportion, yOrigin });
+-                info.originalCenterX = point.X;
++                info.originalCenterX = MeasureLayoutX(element, taskbarFrame);
+             } else {
+                 element.RenderTransformOrigin({ 0.5f, yOrigin });
+-                info.originalCenterX = point.X + (info.elementWidth / 2.0);
++                info.originalCenterX = MeasureLayoutX(element, taskbarFrame) + (info.elementWidth / 2.0);
+             }
+ 
+             void* key = winrt::get_abi(element);
+@@ -1073,11 +1117,19 @@ void InitializeAnimationHooks(void* pThis, FrameworkElement const& taskbarFrame)
+ void OnCompositionTargetRendering(winrt::Windows::Foundation::IInspectable const&,
+                                   winrt::Windows::Foundation::IInspectable const&) {
      try {
++        if (g_unloading) {
++            if (g_isRenderingHooked.exchange(false)) {
++                Media::CompositionTarget::Rendering(g_renderingToken);
++            }
++            return;
++        }
++
          auto now = std::chrono::steady_clock::now();
  
 -        double deltaTime = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -48,3 +224,174 @@ index e56788a..5cf0009 100644
          g_lastRenderTime = now;
  
          double dtSec = std::max(0.0, deltaTime) / 1000.0;
+@@ -1106,7 +1158,14 @@ void OnCompositionTargetRendering(winrt::Windows::Foundation::IInspectable const
+         }
+ 
+         auto it = g_contexts.find(pThis_key);
+-        if (it == g_contexts.end()) return;
++        if (it == g_contexts.end()) {
++            // Orphaned key: no context will ever stop this loop, so stop it here.
++            if (g_isRenderingHooked.exchange(false)) {
++                Media::CompositionTarget::Rendering(g_renderingToken);
++                Wh_Log(L"DockAnimation: Stopped render loop (no context).");
++            }
++            return;
++        }
+ 
+         auto& ctx = it->second;
+ 
+@@ -1157,10 +1216,8 @@ void OnCompositionTargetRendering(winrt::Windows::Foundation::IInspectable const
+                         }
+ 
+                         ctx.lastSig = sig;
+-
+-                        double mx = g_lastMouseX.load();
+-                        if (mx == -1.0) mx = 0.0;
+-                        ApplyAnimation(mx, ctx, currentIntensity, dtSec);
++                        // No ApplyAnimation here: the single call below runs every
++                        // frame; a second one with the same dt doubled the lerp step.
+                     }
+                 }
+             }
+@@ -1170,7 +1227,15 @@ void OnCompositionTargetRendering(winrt::Windows::Foundation::IInspectable const
+             if (ctx.isInitialized) {
+                 RefreshIconPositions(ctx);
+             }
+-            if (ctx.icons.empty()) return;
++            if (ctx.icons.empty()) {
++                // Nothing to animate under the pointer: do not rescan the tree
++                // every frame. The next pointer move starts the loop again.
++                if (g_isMouseInside && g_isRenderingHooked.exchange(false)) {
++                    Media::CompositionTarget::Rendering(g_renderingToken);
++                    Wh_Log(L"DockAnimation: Render loop idle (no icons).");
++                }
++                return;
++            }
+         }
+ 
+         if (g_settings.disableBounce) {
+@@ -1193,7 +1258,19 @@ void OnCompositionTargetRendering(winrt::Windows::Foundation::IInspectable const
+         double mouseX = g_lastMouseX.load();
+         if (mouseX == -1.0) mouseX = 0.0;
+ 
+-        ApplyAnimation(mouseX, ctx, currentIntensity, dtSec);
++        bool moving = ApplyAnimation(mouseX, ctx, currentIntensity, dtSec);
++
++        // Idle: the pointer rests, focus-in is complete, every icon reached its
++        // target and no bounce plays or is about to start. A subscribed Rendering
++        // handler makes the taskbar thread produce a frame every vsync, so stop
++        // it; the next pointer move (or pointer exit) starts the loop again.
++        bool bouncePending = !g_settings.disableBounce && !g_isBouncing;
++        if (!moving && !bouncePending && g_isMouseInside && currentIntensity >= 1.0) {
++            if (g_isRenderingHooked.exchange(false)) {
++                Media::CompositionTarget::Rendering(g_renderingToken);
++                Wh_Log(L"DockAnimation: Render loop idle (nothing moves).");
++            }
++        }
+     } catch (...) {
+         if (g_isRenderingHooked.exchange(false)) {
+             Media::CompositionTarget::Rendering(g_renderingToken);
+@@ -1210,6 +1287,8 @@ int WINAPI TaskbarFrame_OnPointerMoved_Hook(void* pThis, void* pArgs) {
+     auto original = [=]() {
+         return TaskbarFrame_OnPointerMoved_Original(pThis, pArgs);
+     };
++    if (g_unloading)
++        return original();
+     FrameworkElement element = nullptr;
+     ((IUnknown*)pThis)->QueryInterface(winrt::guid_of<FrameworkElement>(), winrt::put_abi(element));
+     if (!element)
+@@ -1221,8 +1300,21 @@ int WINAPI TaskbarFrame_OnPointerMoved_Hook(void* pThis, void* pArgs) {
+     ((IUnknown*)pArgs)->QueryInterface(winrt::guid_of<Input::PointerRoutedEventArgs>(), winrt::put_abi(args));
+     if (!args)
+         return original();
+-    // Initialize animation hooks only once
+-    if (g_contexts.find(pThis) == g_contexts.end()) {
++    // Initialize once per TaskbarFrame. A recreated frame can reuse the old
++    // frame's address: a context whose frame is dead or a different object is
++    // stale and is rebuilt, otherwise the dock stayed off until a mod reload.
++    auto existing = g_contexts.find(pThis);
++    if (existing == g_contexts.end() || existing->second.taskbarFrame.get() != element) {
++        // Drop contexts of taskbar frames that no longer exist (the active one
++        // is left to the render loop, which still reads it).
++        for (auto it = g_contexts.begin(); it != g_contexts.end();) {
++            if (it->first != pThis && it->first != g_activeContextKey.load() &&
++                !it->second.taskbarFrame.get()) {
++                it = g_contexts.erase(it);
++            } else {
++                ++it;
++            }
++        }
+         InitializeAnimationHooks(pThis, element);
+         Wh_Log(L"DockAnimation: Initialized via OnPointerMoved (%s)", className.c_str());
+     }
+@@ -1238,6 +1330,8 @@ int WINAPI TaskbarFrame_OnPointerExited_Hook(void* pThis, void* pArgs) {
+     auto original = [=]() {
+         return TaskbarFrame_OnPointerExited_Original(pThis, pArgs);
+     };
++    if (g_unloading)
++        return original();
+     FrameworkElement element = nullptr;
+     ((IUnknown*)pThis)->QueryInterface(winrt::guid_of<FrameworkElement>(), winrt::put_abi(element));
+     if (!element)
+@@ -1422,27 +1516,33 @@ bool RunFromWindowThread(HWND hWnd,
+ void Wh_ModBeforeUninit() {
+     Wh_Log(L"DockAnimation: Wh_ModBeforeUninit (safe cleanup)");
+ 
++    // First: the pointer hooks must not start a new render loop from now on.
++    g_unloading = true;
++
+     g_activeContextKey = nullptr;
+     g_isBouncing = false;
+     g_isMouseInside = false;
+     g_animationIntensity = 0.0;
+ 
+-    try {
+-        if (g_isRenderingHooked.exchange(false)) {
+-            Media::CompositionTarget::Rendering(g_renderingToken);
+-            Wh_Log(L"DockAnimation: Unhooked CompositionTarget::Rendering.");
+-        }
+-    }
+-    catch (winrt::hresult_error const& e) {
+-        Wh_Log(L"DockAnimation: HRESULT error unhooking rendering: %s",
+-               e.message().c_str());
+-    }
+-
++    // CompositionTarget::Rendering belongs to the taskbar's XAML thread: removing
++    // the handler from this (Windhawk) thread silently did nothing and left a
++    // delegate into the unloaded DLL. Revoke it on the taskbar thread instead.
+     HWND hTaskbar = FindWindow(L"Shell_TrayWnd", NULL);
++    bool ranOnTaskbarThread = false;
+     if (hTaskbar) {
+-        RunFromWindowThread(
++        ranOnTaskbarThread = RunFromWindowThread(
+             hTaskbar,
+             [](PVOID) {
++                try {
++                    if (g_isRenderingHooked.exchange(false)) {
++                        Media::CompositionTarget::Rendering(g_renderingToken);
++                        Wh_Log(L"DockAnimation: Unhooked CompositionTarget::Rendering.");
++                    }
++                }
++                catch (winrt::hresult_error const& e) {
++                    Wh_Log(L"DockAnimation: HRESULT error unhooking rendering: %s",
++                           e.message().c_str());
++                }
+                 try {
+                     for (auto& pair : g_contexts) {
+                         auto& ctx = pair.second;
+@@ -1455,8 +1555,13 @@ void Wh_ModBeforeUninit() {
+             },
+             nullptr);
+     }
+-    else {
+-        g_contexts.clear();
++    if (!ranOnTaskbarThread) {
++        if (g_isRenderingHooked.load()) {
++            Wh_Log(L"DockAnimation: Could not reach the taskbar thread; render loop may still be hooked.");
++        }
++        if (!hTaskbar) {
++            g_contexts.clear();
++        }
+     }
+     g_taskbarViewDllLoaded = false;
+     g_hooksApplied = false;
