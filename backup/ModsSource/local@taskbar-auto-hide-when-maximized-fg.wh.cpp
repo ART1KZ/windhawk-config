@@ -2,7 +2,7 @@
 // @id              taskbar-auto-hide-when-maximized-fg
 // @name            Taskbar auto-hide when maximized (fork)
 // @description     Makes the taskbar auto-hide only when a window is maximized or intersects the taskbar
-// @version         1.2.6-fork.2
+// @version         1.2.6-fork.3
 // @author          m417z
 // @github          https://github.com/m417z
 // @twitter         https://twitter.com/m417z
@@ -947,6 +947,35 @@ using TrayUI_GetStuckRectForMonitor_Win10_t = RECT*(WINAPI*)(void* pThis,
 TrayUI_GetStuckRectForMonitor_Win10_t
     TrayUI_GetStuckRectForMonitor_Win10_Original;
 
+// Fork: a taskbar button that asks for attention (FlashWindowEx: an agent or
+// a messenger finished something in the background) makes Explorer refuse to
+// auto-hide the taskbar until that window is activated. The refusal comes
+// from CTaskListWnd::PermitAutoHide, which asks every button group whether it
+// is flashing. Inside that call only, the groups answer "not flashing": the
+// taskbar still slides in when the flashing starts and the button stays
+// highlighted, but then the taskbar hides as usual.
+std::atomic<DWORD> g_permitAutoHideThreadId;
+
+using CTaskListWnd_PermitAutoHide_t = BOOL(WINAPI*)(void* pThis);
+CTaskListWnd_PermitAutoHide_t CTaskListWnd_PermitAutoHide_Original;
+BOOL WINAPI CTaskListWnd_PermitAutoHide_Hook(void* pThis) {
+    DWORD threadId = GetCurrentThreadId();
+    DWORD prevThreadId = g_permitAutoHideThreadId.exchange(threadId);
+    BOOL ret = CTaskListWnd_PermitAutoHide_Original(pThis);
+    g_permitAutoHideThreadId = prevThreadId;
+    return ret;
+}
+
+using CTaskBtnGroup_IsFlashing_t = BOOL(WINAPI*)(void* pThis);
+CTaskBtnGroup_IsFlashing_t CTaskBtnGroup_IsFlashing_Original;
+BOOL WINAPI CTaskBtnGroup_IsFlashing_Hook(void* pThis) {
+    if (g_permitAutoHideThreadId == GetCurrentThreadId() && !g_unloading) {
+        return FALSE;
+    }
+
+    return CTaskBtnGroup_IsFlashing_Original(pThis);
+}
+
 using TrayUI__Hide_t = void(WINAPI*)(void* pThis);
 TrayUI__Hide_t TrayUI__Hide_Original;
 void WINAPI TrayUI__Hide_Hook(void* pThis) {
@@ -1668,6 +1697,20 @@ bool HookTaskbarSymbols() {
             {LR"(private: virtual __int64 __cdecl CSecondaryTray::v_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
             &CSecondaryTray_v_WndProc_Original,
             CSecondaryTray_v_WndProc_Hook,
+        },
+        // Fork: a flashing taskbar button doesn't block auto-hide. Optional:
+        // without these symbols the taskbar behaves as in upstream.
+        {
+            {LR"(public: virtual int __cdecl CTaskListWnd::PermitAutoHide(void))"},
+            &CTaskListWnd_PermitAutoHide_Original,
+            CTaskListWnd_PermitAutoHide_Hook,
+            true,
+        },
+        {
+            {LR"(public: virtual int __cdecl CTaskBtnGroup::IsFlashing(void))"},
+            &CTaskBtnGroup_IsFlashing_Original,
+            CTaskBtnGroup_IsFlashing_Hook,
+            true,
         },
     };
 
