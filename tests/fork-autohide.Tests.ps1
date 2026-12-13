@@ -62,3 +62,12 @@ Assert-True ((Get-ForkOrigins)['taskbar-auto-hide-when-maximized-fg'] -eq 'taskb
 # Review fix: tray menus that are not standard Windows menus (Qt, WPF) keep the taskbar shown too
 Assert-True ($src -match '(?s)bool IsWindowThreadInMenuMode\(.*?EnumThreadWindows\(.*?WS_POPUP') 'auto-hide-fg: a visible popup of the invisible foreground''s thread counts as an open menu'
 Assert-True ($src -match '(?s)else if \(IsPopupMenuWindow\(hForegroundWnd\)\) \{.*?return IsTaskbarOnScreen\(') 'auto-hide-fg: a popup menu in front leaves the taskbar as it is (hidden under an app context menu, shown under a tray menu)'
+
+# fork.3: a flashing taskbar button (FlashWindowEx) doesn't make Explorer keep the taskbar shown.
+$permit = [regex]::Match($src, '(?s)BOOL WINAPI CTaskListWnd_PermitAutoHide_Hook\(void\* pThis\) \{.*?\n\}').Value
+$flashing = [regex]::Match($src, '(?s)BOOL WINAPI CTaskBtnGroup_IsFlashing_Hook\(void\* pThis\) \{.*?\n\}').Value
+Assert-True ($permit -match 'g_permitAutoHideThreadId\.exchange\(threadId\)' -and $permit -match 'g_permitAutoHideThreadId = prevThreadId;') 'autohide: the "not flashing" answer is scoped to the PermitAutoHide call'
+Assert-True ($flashing -match 'g_permitAutoHideThreadId == GetCurrentThreadId\(\)' -and $flashing -match 'return FALSE;' -and $flashing -match 'CTaskBtnGroup_IsFlashing_Original\(pThis\)') 'autohide: outside PermitAutoHide the buttons still report flashing (highlight kept)'
+Assert-True ($flashing -match '!g_unloading') 'autohide: unloading restores the native flashing behaviour'
+Assert-True ($src -match '(?s)CTaskListWnd::PermitAutoHide\(void\)\)"\},\s*&CTaskListWnd_PermitAutoHide_Original,\s*CTaskListWnd_PermitAutoHide_Hook,\s*true,') 'autohide: the PermitAutoHide hook is optional'
+Assert-True ($src -match '(?s)CTaskBtnGroup::IsFlashing\(void\)\)"\},\s*&CTaskBtnGroup_IsFlashing_Original,\s*CTaskBtnGroup_IsFlashing_Hook,\s*true,') 'autohide: the IsFlashing hook is optional'

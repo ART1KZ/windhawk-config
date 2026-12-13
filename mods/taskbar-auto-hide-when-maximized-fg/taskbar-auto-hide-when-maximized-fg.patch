@@ -1,5 +1,5 @@
 diff --git a/upstream.wh.cpp b/taskbar-auto-hide-when-maximized-fg.wh.cpp
-index 72eded8..8f01071 100644
+index 72eded8..ce55970 100644
 --- a/upstream.wh.cpp
 +++ b/taskbar-auto-hide-when-maximized-fg.wh.cpp
 @@ -1,8 +1,8 @@
@@ -10,7 +10,7 @@ index 72eded8..8f01071 100644
 +// @name            Taskbar auto-hide when maximized (fork)
  // @description     Makes the taskbar auto-hide only when a window is maximized or intersects the taskbar
 -// @version         1.2.6
-+// @version         1.2.6-fork.2
++// @version         1.2.6-fork.3
  // @author          m417z
  // @github          https://github.com/m417z
  // @twitter         https://twitter.com/m417z
@@ -234,7 +234,43 @@ index 72eded8..8f01071 100644
  void* TrayUI_vftable_IInspectable;
  void* TrayUI_vftable_ITrayComponentHost;
  void* CSecondaryTray_vftable_ISecondaryTray;
-@@ -856,6 +1026,11 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
+@@ -777,6 +947,35 @@ using TrayUI_GetStuckRectForMonitor_Win10_t = RECT*(WINAPI*)(void* pThis,
+ TrayUI_GetStuckRectForMonitor_Win10_t
+     TrayUI_GetStuckRectForMonitor_Win10_Original;
+ 
++// Fork: a taskbar button that asks for attention (FlashWindowEx: an agent or
++// a messenger finished something in the background) makes Explorer refuse to
++// auto-hide the taskbar until that window is activated. The refusal comes
++// from CTaskListWnd::PermitAutoHide, which asks every button group whether it
++// is flashing. Inside that call only, the groups answer "not flashing": the
++// taskbar still slides in when the flashing starts and the button stays
++// highlighted, but then the taskbar hides as usual.
++std::atomic<DWORD> g_permitAutoHideThreadId;
++
++using CTaskListWnd_PermitAutoHide_t = BOOL(WINAPI*)(void* pThis);
++CTaskListWnd_PermitAutoHide_t CTaskListWnd_PermitAutoHide_Original;
++BOOL WINAPI CTaskListWnd_PermitAutoHide_Hook(void* pThis) {
++    DWORD threadId = GetCurrentThreadId();
++    DWORD prevThreadId = g_permitAutoHideThreadId.exchange(threadId);
++    BOOL ret = CTaskListWnd_PermitAutoHide_Original(pThis);
++    g_permitAutoHideThreadId = prevThreadId;
++    return ret;
++}
++
++using CTaskBtnGroup_IsFlashing_t = BOOL(WINAPI*)(void* pThis);
++CTaskBtnGroup_IsFlashing_t CTaskBtnGroup_IsFlashing_Original;
++BOOL WINAPI CTaskBtnGroup_IsFlashing_Hook(void* pThis) {
++    if (g_permitAutoHideThreadId == GetCurrentThreadId() && !g_unloading) {
++        return FALSE;
++    }
++
++    return CTaskBtnGroup_IsFlashing_Original(pThis);
++}
++
+ using TrayUI__Hide_t = void(WINAPI*)(void* pThis);
+ TrayUI__Hide_t TrayUI__Hide_Original;
+ void WINAPI TrayUI__Hide_Hook(void* pThis) {
+@@ -856,6 +1055,11 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
          } else {
              SetRectEmpty(rect);
          }
@@ -246,7 +282,7 @@ index 72eded8..8f01071 100644
      } else if (Msg == g_updateTaskbarStateRegisteredMsg) {
          if (!g_wasAutoHideProcessed) {
              g_wasAutoHideProcessed = true;
-@@ -869,7 +1044,8 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
+@@ -869,7 +1073,8 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
          }
  
          HMONITOR monitor = TrayUI_GetStuckMonitor_Original(pThis);
@@ -256,7 +292,7 @@ index 72eded8..8f01071 100644
  
          void* pTrayUI_IInspectable =
              QueryViaVtableBackwards(pThis, TrayUI_vftable_IInspectable);
-@@ -896,6 +1072,8 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
+@@ -896,6 +1101,8 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
              }
          }
  
@@ -265,7 +301,7 @@ index 72eded8..8f01071 100644
          if (wParam) {
              RemoveProp(hWnd, kUpdateTaskbarStatePendingTickCount);
          }
-@@ -922,6 +1100,11 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
+@@ -922,6 +1129,11 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
          Wh_Log(L"WM_NCDESTROY: %08X", (DWORD)(ULONG_PTR)hWnd);
          g_taskbarsKeptShown.erase(pThis);
          g_taskbarToViewCoordinator.erase(hWnd);
@@ -277,7 +313,7 @@ index 72eded8..8f01071 100644
      } else if (Msg == g_updateTaskbarStateRegisteredMsg) {
          void* pCSecondaryTray_ISecondaryTray =
              QueryViaVtable(pThis, CSecondaryTray_vftable_ISecondaryTray);
-@@ -929,7 +1112,8 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
+@@ -929,7 +1141,8 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
          HMONITOR monitor =
              CSecondaryTray_GetMonitor_Original(pCSecondaryTray_ISecondaryTray);
  
@@ -287,7 +323,7 @@ index 72eded8..8f01071 100644
  
          bool keptShown = g_taskbarsKeptShown.contains(pThis);
  
-@@ -951,6 +1135,8 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
+@@ -951,6 +1164,8 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
              }
          }
  
@@ -296,7 +332,7 @@ index 72eded8..8f01071 100644
          if (wParam) {
              RemoveProp(hWnd, kUpdateTaskbarStatePendingTickCount);
          }
-@@ -1074,6 +1260,10 @@ void CALLBACK WinEventProc(HWINEVENTHOOK hWinEventHook,
+@@ -1074,6 +1289,10 @@ void CALLBACK WinEventProc(HWINEVENTHOOK hWinEventHook,
  }
  
  DWORD WINAPI WinEventHookThread(LPVOID lpThreadParameter) {
@@ -307,7 +343,7 @@ index 72eded8..8f01071 100644
      HWINEVENTHOOK winObjectEventHook1 =
          SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, nullptr,
                          WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT);
-@@ -1122,6 +1312,13 @@ DWORD WINAPI WinEventHookThread(LPVOID lpThreadParameter) {
+@@ -1122,6 +1341,13 @@ DWORD WINAPI WinEventHookThread(LPVOID lpThreadParameter) {
          DispatchMessage(&msg);
      }
  
@@ -321,7 +357,28 @@ index 72eded8..8f01071 100644
      if (winObjectEventHook1) {
          UnhookWinEvent(winObjectEventHook1);
      }
-@@ -1609,6 +1806,26 @@ void Wh_ModAfterInit() {
+@@ -1472,6 +1698,20 @@ bool HookTaskbarSymbols() {
+             &CSecondaryTray_v_WndProc_Original,
+             CSecondaryTray_v_WndProc_Hook,
+         },
++        // Fork: a flashing taskbar button doesn't block auto-hide. Optional:
++        // without these symbols the taskbar behaves as in upstream.
++        {
++            {LR"(public: virtual int __cdecl CTaskListWnd::PermitAutoHide(void))"},
++            &CTaskListWnd_PermitAutoHide_Original,
++            CTaskListWnd_PermitAutoHide_Hook,
++            true,
++        },
++        {
++            {LR"(public: virtual int __cdecl CTaskBtnGroup::IsFlashing(void))"},
++            &CTaskBtnGroup_IsFlashing_Original,
++            CTaskBtnGroup_IsFlashing_Hook,
++            true,
++        },
+     };
+ 
+     return HookSymbols(module, symbolHooks, ARRAYSIZE(symbolHooks));
+@@ -1609,6 +1849,26 @@ void Wh_ModAfterInit() {
      }
  }
  
