@@ -4,15 +4,16 @@
 .DESCRIPTION
     For a PC where Windhawk is already installed (https://windhawk.net). No GitHub account needed:
 
-      irm https://raw.githubusercontent.com/ART1KZ/windhawk-config/main/setup.ps1 -OutFile $env:TEMP\wh-setup.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\wh-setup.ps1
+      irm https://raw.githubusercontent.com/ART1KZ/windhawk-config/main/setup.ps1 -OutFile $env:TEMP\wh-setup.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\wh-setup.ps1; Remove-Item $env:TEMP\wh-setup.ps1
 
     1. Checks that Windhawk is installed (exit 6 if not).
     2. Downloads this repository as a ZIP (unless -Source points to a local copy).
-    3. Installs the Inter font for the current user if it is missing: the Change More Fonts mod
-       uses it. Inter 4.1 from github.com/rsms/inter, checked by SHA-256.
-    4. Runs scripts\restore.ps1 on backup\: asks for UAC once, replaces the settings of the mods
-       in the backup, keeps other mods. Exit code is restore's (see restore.ps1).
-    -DryRun changes nothing and prints what restore would do.
+    3. Asks for UAC once (exit 5 if refused); the rest runs elevated, its log is shown here.
+    4. Installs the Inter font for all users if the "Inter" family is missing: the Change More
+       Fonts mod uses it. Inter 4.1 from github.com/rsms/inter, checked by SHA-256.
+    5. Runs scripts\restore.ps1 on backup\: replaces the settings of the mods in the backup,
+       keeps other mods. Exit code is restore's (see restore.ps1).
+    -DryRun changes nothing: no UAC, prints what restore would do.
     Keep this file ASCII-only: Windows PowerShell 5.1 reads BOM-less scripts as ANSI.
 #>
 [CmdletBinding()]
@@ -21,6 +22,7 @@ param(
     [switch]$DryRun,
     [switch]$SkipFont,
     [string]$WindhawkInstallDir,
+    [string]$LogPath,
     # For tests: install the font even if present, into this folder and registry key, then stop.
     [switch]$ForceFont,
     [switch]$FontOnly,
@@ -40,22 +42,18 @@ $InterFonts = [ordered]@{
     'InterVariable.ttf'        = 'Inter Variable (TrueType)'
     'InterVariable-Italic.ttf' = 'Inter Variable Italic (TrueType)'
 }
-$SystemFontKeys = @(
-    'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts',
-    'HKCU:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
-)
+$SystemFontDir = Join-Path $env:windir 'Fonts'
+$SystemFontKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
 
 function Test-InterInstalled {
-    param([string[]]$Keys)
-    foreach ($key in $Keys) {
-        $props = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
-        if ($props -and ($props.PSObject.Properties.Name -match '^Inter\b')) { return $true }
-    }
-    return $false
+    # The mod asks for the family "Inter" exactly ("Inter Variable" or "Inter Tight" do not count).
+    Add-Type -AssemblyName System.Drawing
+    $families = (New-Object System.Drawing.Text.InstalledFontCollection).Families | ForEach-Object { $_.Name }
+    return ($families -contains 'Inter')
 }
 
 function Install-Inter {
-    param([string]$Dir, [string]$Key, [bool]$Announce)
+    param([string]$Dir, [string]$Key)
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ('inter-{0}.zip' -f [guid]::NewGuid().ToString('N'))
     try {
         Write-Host "Downloading the Inter font from $InterZipUrl ..."
@@ -63,19 +61,23 @@ function Install-Inter {
         $hash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
         if ($hash -ne $InterZipSha256) { throw "Inter ZIP checksum mismatch: $hash" }
         New-Item -ItemType Directory -Force -Path $Dir | Out-Null
-        if (-not (Test-Path -LiteralPath $Key)) { New-Item -Path $Key -Force | Out-Null }
         $zip = [IO.Compression.ZipFile]::OpenRead($tmp)
         try {
             foreach ($file in $InterFonts.Keys) {
                 $entry = $zip.Entries | Where-Object { $_.FullName -eq $file }
                 if (-not $entry) { throw "$file not found in the Inter ZIP" }
-                $dest = Join-Path $Dir $file
-                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dest, $true)
-                New-ItemProperty -LiteralPath $Key -Name $InterFonts[$file] -Value $dest -PropertyType String -Force | Out-Null
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $Dir $file), $true)
             }
         }
         finally { $zip.Dispose() }
-        if ($Announce) {
+        # Register only after every file is in place, so a failed run is retried next time.
+        if (-not (Test-Path -LiteralPath $Key)) { New-Item -Path $Key -Force | Out-Null }
+        $system = ($Dir -eq $SystemFontDir)
+        foreach ($file in $InterFonts.Keys) {
+            $value = if ($system) { $file } else { Join-Path $Dir $file }
+            New-ItemProperty -LiteralPath $Key -Name $InterFonts[$file] -Value $value -PropertyType String -Force | Out-Null
+        }
+        if ($system) {
             # Make the fonts usable now, without signing out.
             Add-Type -Namespace WhSetup -Name Font -MemberDefinition @'
 [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] public static extern int AddFontResourceW(string file);
@@ -90,58 +92,86 @@ function Install-Inter {
     finally { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
 }
 
+# ---- Test hook: font only, into a given folder and key ----
+if ($FontOnly) {
+    if ($ForceFont -or -not (Test-InterInstalled)) { Install-Inter -Dir $FontDir -Key $FontRegKey }
+    exit 0
+}
+
 # ---- 1. Windhawk must be installed ----
 $installDir = if ($WindhawkInstallDir) { $WindhawkInstallDir } else { Join-Path $env:ProgramFiles 'Windhawk' }
-if (-not $FontOnly -and -not (Test-Path -LiteralPath (Join-Path $installDir 'windhawk.exe'))) {
+if (-not (Test-Path -LiteralPath (Join-Path $installDir 'windhawk.exe'))) {
     Write-Host "Windhawk is not installed ($installDir\windhawk.exe not found)."
     Write-Host 'Install it from https://windhawk.net, then run this script again.'
+    Write-Host 'Installed in another folder? Add: -WindhawkInstallDir "<that folder>"'
     exit 6
 }
 
-# ---- 2. Get the repository ----
 $downloaded = $null
-if ($Source) {
-    $Source = (Resolve-Path -LiteralPath $Source).Path
-}
-else {
-    $downloaded = Join-Path ([IO.Path]::GetTempPath()) ('windhawk-config-{0}' -f [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $downloaded | Out-Null
-    $zipPath = Join-Path $downloaded 'repo.zip'
-    Write-Host "Downloading $RepoZipUrl ..."
-    Invoke-WebRequest -Uri $RepoZipUrl -OutFile $zipPath -UseBasicParsing
-    [IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $downloaded)
-    $Source = Join-Path $downloaded 'windhawk-config-main'
-}
-
 try {
-    # ---- 3. Inter font ----
-    if (-not $SkipFont) {
-        $keys = if ($FontRegKey) { @($FontRegKey) } else { $SystemFontKeys }
-        if (-not $ForceFont -and (Test-InterInstalled -Keys $keys)) {
-            Write-Host 'Inter is already installed.'
-        }
-        elseif ($DryRun) {
-            Write-Host '[dry-run] Would install the Inter font for the current user.'
-        }
-        else {
-            $dir = if ($FontDir) { $FontDir } else { Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts' }
-            $key = if ($FontRegKey) { $FontRegKey } else { $SystemFontKeys[1] }
-            Install-Inter -Dir $dir -Key $key -Announce (-not $FontDir)
-        }
+    # ---- 2. Get the repository ----
+    if ($Source) {
+        $Source = (Resolve-Path -LiteralPath $Source).Path
     }
-    if ($FontOnly) { exit 0 }
+    else {
+        $downloaded = Join-Path ([IO.Path]::GetTempPath()) ('windhawk-config-{0}' -f [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $downloaded | Out-Null
+        $zipPath = Join-Path $downloaded 'repo.zip'
+        Write-Host "Downloading $RepoZipUrl ..."
+        Invoke-WebRequest -Uri $RepoZipUrl -OutFile $zipPath -UseBasicParsing
+        [IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $downloaded)
+        $Source = Join-Path $downloaded 'windhawk-config-main'
+    }
+    . (Join-Path $Source 'scripts\Windhawk.Common.ps1')
+    $restore = Join-Path $Source 'scripts\restore.ps1'
+    $restoreArgs = @{ BackupPath = (Join-Path $Source 'backup') }
+    if ($WindhawkInstallDir) { $restoreArgs.WindhawkInstallDir = $WindhawkInstallDir }
 
-    # ---- 4. Restore the backup ----
-    $restoreArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Source 'scripts\restore.ps1'),
-        '-BackupPath', (Join-Path $Source 'backup'))
-    if ($DryRun) { $restoreArgs += '-DryRun' }
-    if ($WindhawkInstallDir) { $restoreArgs += @('-WindhawkInstallDir', $WindhawkInstallDir) }
-    & powershell.exe @restoreArgs
-    $code = $LASTEXITCODE
-    if ($code -eq 0 -and -not $DryRun) {
-        Write-Host ''
-        Write-Host 'Done. Sign out and back in (or restart) so every app picks up the mods and the font.'
+    # ---- Dry run: no UAC, nothing changed ----
+    if ($DryRun) {
+        if (-not $SkipFont) {
+            if (Test-InterInstalled) { Write-Host 'Inter is already installed.' }
+            else { Write-Host '[dry-run] Would install the Inter font for all users.' }
+        }
+        & $restore @restoreArgs -DryRun
+        exit $LASTEXITCODE
     }
+
+    # ---- 3. Not elevated: re-run elevated once, then show its log and result here ----
+    if (-not (Test-IsAdministrator)) {
+        $log = Join-Path ([IO.Path]::GetTempPath()) ('windhawk-setup-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+        $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Source 'setup.ps1'), '-Source', $Source, '-LogPath', $log)
+        if ($SkipFont) { $childArgs += '-SkipFont' }
+        if ($WindhawkInstallDir) { $childArgs += @('-WindhawkInstallDir', $WindhawkInstallDir) }
+        Write-Host 'Administrator rights are needed; asking via UAC...'
+        try { $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList (($childArgs | ForEach-Object { ConvertTo-CommandLineArg $_ }) -join ' ') }
+        catch { Write-Host 'Administrator rights were refused; nothing was changed.'; exit 5 }
+        if (Test-Path -LiteralPath $log) {
+            Get-Content -LiteralPath $log | Write-Host
+            Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
+        }
+        if ($p.ExitCode -eq 0) {
+            Write-Host ''
+            Write-Host 'Done. Sign out and back in (or restart) so every app picks up the mods and the font.'
+        }
+        exit $p.ExitCode
+    }
+
+    # ---- Elevated run ----
+    if ($LogPath) { Start-Transcript -LiteralPath $LogPath -Force | Out-Null }
+    $code = 7
+    try {
+        # ---- 4. Inter font ----
+        if (-not $SkipFont) {
+            if (Test-InterInstalled) { Write-Host 'Inter is already installed.' }
+            else { Install-Inter -Dir $SystemFontDir -Key $SystemFontKey }
+        }
+        # ---- 5. Restore the backup (already elevated, so it runs here without another UAC) ----
+        & $restore @restoreArgs
+        $code = $LASTEXITCODE
+    }
+    catch { Write-Host "FAILED: $($_.Exception.Message)" }
+    finally { if ($LogPath) { Stop-Transcript | Out-Null } }
     exit $code
 }
 finally {

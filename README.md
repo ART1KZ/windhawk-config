@@ -6,17 +6,17 @@
 
 ## Поставить на другой компьютер
 
-Нужен только установленный [Windhawk](https://windhawk.net), аккаунт GitHub не нужен. Откройте PowerShell (Win+X → «Терминал») и вставьте одну строку:
+Нужен только установленный [Windhawk](https://windhawk.net), аккаунт GitHub не нужен. Откройте PowerShell (Win+X → «Терминал», в Windows 10 — «Windows PowerShell») и вставьте одну строку:
 
 ```powershell
-irm https://raw.githubusercontent.com/ART1KZ/windhawk-config/main/setup.ps1 -OutFile $env:TEMP\wh-setup.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\wh-setup.ps1
+irm https://raw.githubusercontent.com/ART1KZ/windhawk-config/main/setup.ps1 -OutFile $env:TEMP\wh-setup.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\wh-setup.ps1; Remove-Item $env:TEMP\wh-setup.ps1
 ```
 
-Скрипт [`setup.ps1`](setup.ps1) скачивает этот репозиторий, ставит шрифт Inter (он нужен моду Change More Fonts), если его нет, и запускает восстановление из `backup\`. На запрос UAC нажмите «Да». Потом выйдите из учётной записи и зайдите снова.
+Скрипт [`setup.ps1`](setup.ps1) скачивает этот репозиторий, один раз просит права администратора (нажмите «Да»), ставит шрифт Inter для всех пользователей, если его нет (он нужен моду Change More Fonts), и восстанавливает моды из `backup\`. Потом выйдите из учётной записи и зайдите снова.
 
 - Настройки модов из бэкапа заменяют ваши. Моды, которых нет в бэкапе, остаются как были.
 - Погода в Dynamic Island настроена на Сургут: город меняется в настройках мода.
-- Чтобы сначала посмотреть, что будет сделано, добавьте `-DryRun` в конец строки.
+- Чтобы сначала посмотреть, что будет сделано, ничего не меняя, допишите ` -DryRun` после второго `wh-setup.ps1` (перед `; Remove-Item`).
 
 ## Форки
 
